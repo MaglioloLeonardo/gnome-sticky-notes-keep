@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Extracts the placement methods from the INSTALLED notes.js and tests them
+against a made-up three-monitor desk, so it checks the code that really runs.
+
+Monitors have an EDID identity and a *mutable* connector name, because one of
+the scenarios is names being renumbered between boots while identities stay.
+"""
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+EXT = pathlib.Path.home() / '.local/share/gnome-shell/extensions/sticky-notes@johanan.in'
+NOTES = EXT / 'notes.js'
+
+# alias -> EDID identity, geometry, initial connector name
+MONITORS = {
+    'main': {'vendor': 'ACM', 'product': 'Monitor A', 'serial': 'SERIAL-A',
+               'connector': 'DP-8', 'builtin': False,
+               'x': 1920, 'y': 0, 'w': 2560, 'h': 1440},
+    'side': {'vendor': 'ACM', 'product': 'Monitor B', 'serial': 'SERIAL-B',
+                 'connector': 'DP-6', 'builtin': False,
+                 'x': 0, 'y': 240, 'w': 1920, 'h': 1200},
+    'laptop': {'vendor': 'LAP', 'product': '0x0001', 'serial': '0x00000000',
+                  'connector': 'eDP-1', 'builtin': True,
+                  'x': 1920, 'y': 1440, 'w': 1920, 'h': 1080},
+}
+ALL = ['main', 'side', 'laptop']
+WITHOUT_SIDE = ['main', 'laptop']
+
+
+def extract_method(name):
+    src = NOTES.read_text()
+    try:
+        start = src.index(f'    {name}(')
+    except ValueError:
+        sys.exit(f'method {name} not found: the patch is not applied')
+    depth, i, seen = 0, start, False
+    while i < len(src):
+        if src[i] == '{':
+            depth, seen = depth + 1, True
+        elif src[i] == '}':
+            depth -= 1
+            if seen and depth == 0:
+                return src[start:i + 1]
+        i += 1
+    sys.exit(f'method {name} is malformed')
+
+
+def build_harness():
+    methods = '\n\n'.join(extract_method(n) for n in
+                          ('_layoutKey', '_monitorIds', '_applyHome', '_rememberHome'))
+    return f'''
+import {{clamp, MIN_W, MIN_H}} from 'file://{EXT}/model.js';
+
+const HOME_LIMIT = 12;
+const MONITORS = {json.dumps(MONITORS)};
+
+// Fake Mutter backend exposing the same methods _monitorIds uses.
+let plugged = [];
+globalThis.global = {{
+    backend: {{
+        get_monitor_manager: () => ({{
+            get_monitors: () => Object.entries(MONITORS).map(([alias, m]) => ({{
+                is_active: () => plugged.includes(alias),
+                is_builtin: () => m.builtin,
+                get_vendor: () => m.vendor,
+                get_product: () => m.product,
+                get_serial: () => m.serial,
+                get_connector: () => m.connector,
+            }})),
+        }}),
+    }},
+}};
+
+class Placer {{
+    _workAreas() {{ return plugged.map(a => MONITORS[a]); }}
+
+{methods}
+
+    changeMonitors(note, list) {{
+        plugged = list;
+        this._applyHome(note);
+        const [x, y, w, h] = clamp(note.x, note.y, note.w, note.h,
+            this._workAreas(), MIN_W, MIN_H, 960, 1200);
+        [note.x, note.y, note.w, note.h] = [x, y, w, h];
+        this._rememberHome(note);
+    }}
+
+    move(note, x, y) {{
+        note.x = x; note.y = y;
+        this._rememberHome(note);
+    }}
+
+    monitorOf(note) {{
+        const cx = note.x + Math.trunc(note.w / 2), cy = note.y + Math.trunc(note.h / 2);
+        for (const [alias, m] of Object.entries(MONITORS))
+            if (cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h) return alias;
+        return '(off)';
+    }}
+}}
+
+let fail = 0;
+const check = (name, cond, extra) => {{
+    print((cond ? '  ok   ' : '  FAIL ') + name + (cond ? '' : '  -> ' + extra));
+    if (!cond) fail++;
+}};
+
+print('Scenario A: the note is on the monitor being unplugged');
+{{
+    const note = {{id: 1, x: 846, y: 727, w: 300, h: 500, homes: {{}}}};
+    const p = new Placer();
+    p.changeMonitors(note, {json.dumps(ALL)});
+    check('starts on the side monitor', p.monitorOf(note) === 'side', p.monitorOf(note));
+    const home = {{x: note.x, y: note.y}};
+
+    p.changeMonitors(note, {json.dumps(WITHOUT_SIDE)});
+    check('unplug the side one: it lands on a visible screen',
+        {json.dumps(WITHOUT_SIDE)}.includes(p.monitorOf(note)), p.monitorOf(note));
+
+    p.move(note, 2100, 200);
+    p.changeMonitors(note, {json.dumps(ALL)});
+    check('plug back in: it returns EXACTLY where it was',
+        note.x === home.x && note.y === home.y,
+        `${{note.x}},${{note.y}} instead of ${{home.x}},${{home.y}}`);
+
+    p.changeMonitors(note, {json.dumps(WITHOUT_SIDE)});
+    check('unplug again: it finds the position chosen for that sub-configuration',
+        note.x === 2100 && note.y === 200, `${{note.x}},${{note.y}}`);
+}}
+
+print('\\nScenario B: the note is on a monitor that stays plugged in');
+{{
+    const note = {{id: 2, x: 4078, y: 49, w: 394, h: 468, homes: {{}}}};
+    const p = new Placer();
+    p.changeMonitors(note, {json.dumps(ALL)});
+    const before = {{x: note.x, y: note.y}};
+    p.changeMonitors(note, {json.dumps(WITHOUT_SIDE)});
+    check('unplug the side one: NO change',
+        note.x === before.x && note.y === before.y, `${{note.x}},${{note.y}}`);
+    p.changeMonitors(note, {json.dumps(ALL)});
+    check('plug back in: still no change',
+        note.x === before.x && note.y === before.y, `${{note.x}},${{note.y}}`);
+}}
+
+print('\\nScenario C: connector names change, identities do not');
+{{
+    const note = {{id: 3, x: 846, y: 727, w: 300, h: 500, homes: {{}}}};
+    const p = new Placer();
+    p.changeMonitors(note, {json.dumps(ALL)});
+    const home = {{x: note.x, y: note.y}};
+    const keyBefore = p._layoutKey();
+
+    // What really happens between two boots of the same desk.
+    MONITORS.main.connector = 'DP-13';
+    MONITORS.side.connector = 'DP-7';
+
+    check('the key does not change when connectors are renumbered',
+        p._layoutKey() === keyBefore, `${{keyBefore}} -> ${{p._layoutKey()}}`);
+    p.changeMonitors(note, {json.dumps(ALL)});
+    check('and the note stays put',
+        note.x === home.x && note.y === home.y, `${{note.x}},${{note.y}}`);
+    check('the key contains no connector names',
+        !/DP-|eDP-/.test(p._layoutKey()), p._layoutKey());
+    check('the key contains the EDID identities',
+        p._layoutKey().includes('SERIAL-A') && p._layoutKey().includes('SERIAL-B'),
+        p._layoutKey());
+}}
+
+print('\\nScenario D: size of the map');
+{{
+    const note = {{id: 4, x: 2100, y: 100, w: 300, h: 300, homes: {{}}}};
+    const p = new Placer();
+    plugged = {json.dumps(ALL)};
+    for (let i = 0; i < 20; i++)
+        note.homes[`fake-${{i}}`] = {{x: i, y: i, seen: i}};
+    p._rememberHome(note);
+    check(`keeps no more than ${{HOME_LIMIT}} configurations`,
+        Object.keys(note.homes).length <= HOME_LIMIT, String(Object.keys(note.homes).length));
+    check('drops the oldest, not the recent ones',
+        note.homes['fake-19'] !== undefined && note.homes['fake-0'] === undefined,
+        JSON.stringify(Object.keys(note.homes)));
+    const a = p._layoutKey();
+    plugged = {json.dumps(list(reversed(ALL)))};
+    check('the key does not depend on monitor order', a === p._layoutKey(), a);
+    plugged = {json.dumps(WITHOUT_SIDE)};
+    check('two different configurations give different keys', a !== p._layoutKey(), a);
+}}
+
+print(fail === 0 ? '\\nAll scenarios passed.' : `\\n${{fail}} checks failed.`);
+'''
+
+
+def main():
+    if not NOTES.is_file():
+        sys.exit(f'{NOTES} is missing')
+    with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as fh:
+        fh.write(build_harness())
+        path = fh.name
+    try:
+        done = subprocess.run(['gjs', '-m', path], capture_output=True, text=True, timeout=60)
+        print(done.stdout, end='')
+        if done.stderr.strip():
+            print(done.stderr.strip(), file=sys.stderr)
+        return 0 if 'All scenarios passed' in done.stdout else 1
+    finally:
+        pathlib.Path(path).unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

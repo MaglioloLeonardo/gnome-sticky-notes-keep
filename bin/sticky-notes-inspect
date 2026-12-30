@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Shows what is really on disk: position, size, monitor and remembered
+positions of each sticky note.
+
+  sticky-notes-inspect                  full table
+  sticky-notes-inspect --compact        short summary (used by the check)
+  sticky-notes-inspect <file.json>      inspect a snapshot
+"""
+
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+GREEN, YELLOW, RED, OFF = '\033[32m', '\033[33m', '\033[31m', '\033[0m'
+DEFAULT = pathlib.Path.home() / '.local/share/sticky-notes/notes.json'
+
+
+def monitors():
+    """Name and geometry of each monitor, from xrandr --listmonitors."""
+    try:
+        out = subprocess.run(['xrandr', '--listmonitors'],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines()[1:]:
+        m = re.search(r'(\S+)\s+(\d+)/\d+x(\d+)/\d+\+(\d+)\+(\d+)\s+(\S+)$', line)
+        if m:
+            found.append({'name': m.group(6), 'w': int(m.group(2)), 'h': int(m.group(3)),
+                          'x': int(m.group(4)), 'y': int(m.group(5))})
+    return found
+
+
+def which_monitor(note, mons):
+    cx = note.get('x', 0) + note.get('w', 0) // 2
+    cy = note.get('y', 0) + note.get('h', 0) // 2
+    for mon in mons:
+        if mon['x'] <= cx < mon['x'] + mon['w'] and mon['y'] <= cy < mon['y'] + mon['h']:
+            return mon['name']
+    return '(off)'
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    compact = '--compact' in sys.argv
+    path = pathlib.Path(args[0]) if args else DEFAULT
+
+    if not path.is_file():
+        print(f'no store in {path}')
+        return 1
+    try:
+        store = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f'{RED}✗{OFF} unreadable store: {exc}')
+        return 1
+
+    notes = store.get('notes', [])
+    trash = store.get('trash', [])
+    mons = monitors()
+
+    no_pos = [n.get('id') for n in notes
+              if not isinstance(n.get('x'), int) or not isinstance(n.get('y'), int)]
+    no_home = [n.get('id') for n in notes if not n.get('homes')]
+    away = [n.get('id') for n in notes
+            if n.get('homes')
+            and not any(h.get('x') == n.get('x') and h.get('y') == n.get('y')
+                        for h in n['homes'].values())]
+
+    if compact:
+        print(f'  {GREEN}✓{OFF} {len(notes)} notes, {len(trash)} in the trash')
+        print(f'  {GREEN}✓{OFF} position saved for every note' if not no_pos
+              else f'  {RED}✗{OFF} missing position for notes {no_pos}')
+        if no_home:
+            print(f'  {YELLOW}…{OFF} no per-configuration positions: {no_home} '
+                  f'(filled in on the first save after logging back in)')
+        else:
+            conf = sum(len(n['homes']) for n in notes)
+            print(f'  {GREEN}✓{OFF} {conf} positions saved across '
+                  f'{len({k for n in notes for k in n["homes"]})} monitor configurations')
+        if away:
+            print(f'  {YELLOW}…{OFF} current position not recorded yet: {away}')
+        if no_pos:
+            return 1
+        return 2 if (no_home or away) else 0
+
+    print(f'File:     {path}')
+    print(f'Bytes:    {path.stat().st_size}')
+    if mons:
+        print('Monitors: ' + ', '.join(
+            f"{m['name']} {m['w']}x{m['h']}+{m['x']}+{m['y']}" for m in mons))
+    print()
+    if not notes:
+        print('No notes.')
+        return 0
+
+    print(f"{'#':>3}  {'x':>6} {'y':>6} {'w':>5} {'h':>5}  {'monitor':<8} "
+          f"{'memory':>13}  {'ws':>2} {'flags':<5} text")
+    print('-' * 92)
+    for n in notes:
+        text = (n.get('text') or '').replace('\n', ' ⏎ ')
+        text = text[:24] + '…' if len(text) > 25 else text
+        homes = n.get('homes') or {}
+        home = f'{len(homes)} conf.' if homes else '—'
+        same = any(h.get('x') == n.get('x') and h.get('y') == n.get('y') for h in homes.values())
+        mark = '=' if same else ('→' if homes else ' ')
+        flags = ''.join(c for c, k in (('T', 'on_top'), ('L', 'locked')) if n.get(k)) or '-'
+        print(f"{n.get('id', '?'):>3}  {n.get('x', '?'):>6} {n.get('y', '?'):>6} "
+              f"{n.get('w', '?'):>5} {n.get('h', '?'):>5}  {which_monitor(n, mons):<8} "
+              f"{mark}{home:>12}  {n.get('workspace', '-'):>2} {flags:<5} {text}")
+    print()
+    print(f'{len(notes)} notes, {len(trash)} in the trash. '
+          'Memory column: how many monitor configurations are remembered; '
+          '"=" means the current position is one of them.')
+    keys = {k for n in notes for k in (n.get('homes') or {})}
+    if keys:
+        print()
+        print('Remembered monitor configurations:')
+        for k in sorted(keys):
+            count = sum(1 for n in notes if k in (n.get('homes') or {}))
+            label = k if len(k) <= 70 else k[:69] + '…'
+            print(f'  {count:>2} notes  {label}')
+    print('Flags: T = above windows, L = locked.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,6 @@
+[Unit]
+Description=Weekly report on writing mistakes
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/writing-reviewer report --days 7

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+exec "$HOME/.local/share/sticky-notes-keep/venv/bin/python" \
+     "$HOME/.local/share/sticky-notes-keep/sync.py" "$@"

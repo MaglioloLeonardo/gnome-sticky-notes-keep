@@ -1,0 +1,7 @@
+[Unit]
+Description=Two-way mirror between the sticky notes and Google Keep
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sticky-notes-keep sync

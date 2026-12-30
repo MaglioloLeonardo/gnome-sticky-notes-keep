@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# End-to-end check of the sticky notes: installation, autostart, local
+# patches, persistence, backup, Keep mirror. Safe to run at any time.
+UUID="sticky-notes@johanan.in"
+EXT="$HOME/.local/share/gnome-shell/extensions/$UUID"
+STORE="$HOME/.local/share/sticky-notes/notes.json"
+KEEP="$HOME/.local/share/sticky-notes-keep"
+HERE="$(dirname "$0")"
+BK="${STICKY_BACKUP_DIR:-$("$HERE/sticky-notes-configure" --get backup.folder '~/.local/share/sticky-notes-backup')}"
+ok=0; ko=0; wait=0
+pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; ok=$((ok+1)); }
+fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; ko=$((ko+1)); }
+pend() { printf '  \033[33m…\033[0m %s\n' "$1"; wait=$((wait+1)); }
+
+echo "1. Installation"
+if [ -f "$EXT/metadata.json" ]; then
+  pass "extension present (v$(python3 -c "import json;print(json.load(open('$EXT/metadata.json'))['version'])" 2>/dev/null))"
+else
+  fail "extension not installed in $EXT"
+fi
+sv=$(gnome-shell --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+if python3 -c "import json,sys;sys.exit(0 if '$sv' in json.load(open('$EXT/metadata.json'))['shell-version'] else 1)" 2>/dev/null; then
+  pass "compatible with GNOME Shell $sv"
+else
+  fail "metadata does not declare GNOME Shell $sv"
+fi
+[ -f "$EXT/schemas/gschemas.compiled" ] && pass "GSettings schema compiled" || fail "schema not compiled"
+
+echo "2. Autostart"
+gsettings get org.gnome.shell enabled-extensions | grep -q "$UUID" \
+  && pass "in enabled-extensions (the shell loads it at login)" \
+  || fail "not in enabled-extensions: it will not start on its own"
+[ "$(gsettings get org.gnome.shell disable-user-extensions)" = "false" ] \
+  && pass "user extensions enabled" \
+  || fail "disable-user-extensions is true: no extension will load"
+
+echo "3. State in the running shell"
+info=$(gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+       --method org.gnome.Shell.Extensions.GetExtensionInfo "$UUID" 2>/dev/null)
+state=$(printf '%s' "$info" | grep -oE "'state': <[0-9.]+>" | grep -oE '[0-9]+' | head -1)
+case "$state" in
+  1) pass "active (state 1 = ENABLED)" ;;
+  3) fail "load error (state 3 = ERROR): see section 5" ;;
+  "") pend "not loaded by the shell yet: log out and back in" ;;
+  *) pend "state $state (not ENABLED yet)" ;;
+esac
+start=$(ps -o lstart= -C gnome-shell 2>/dev/null | head -1)
+[ -n "$start" ] && echo "     shell running since: $start"
+
+echo "4. Persistence on disk"
+if [ -f "$STORE" ]; then
+  pass "store present ($(stat -c%s "$STORE") bytes, modified $(date -r "$STORE" '+%H:%M:%S'))"
+  python3 "$HERE/sticky-notes-inspect" "$STORE" --compact; rc=$?
+  [ "$rc" -eq 2 ] && wait=$((wait+1))
+  [ "$rc" -eq 1 ] && ko=$((ko+1))
+else
+  pend "no note created yet (the store appears on the first save)"
+fi
+
+echo "5. Errors and last results"
+# A recent window, not the whole boot: a passing network failure should not
+# stay red forever.
+err=$(journalctl --user --since "-60 min" --no-pager 2>/dev/null \
+      | grep -iE 'sticky.?notes' | grep -iE 'error|exception|fail' | tail -3)
+[ -z "$err" ] && pass "no errors in the last hour" \
+  || { fail "errors in the last hour:"; printf '     %s\n' "$err"; }
+for u in sticky-notes-backup sticky-notes-keep sticky-notes-keep-push; do
+  res=$(systemctl --user show "$u.service" -p Result --value 2>/dev/null)
+  case "$res" in
+    success|"") pass "$u: last run succeeded" ;;
+    *) fail "$u: last run failed ($res)" ;;
+  esac
+done
+
+echo "6. Color patches"
+if [ -f "$EXT/colors.js" ]; then
+  pass "not needed: this version keeps colors and palette in its preferences"
+else
+  if grep -qF 'color: this._pickColor(id),' "$EXT/notes.js" 2>/dev/null \
+     && grep -qF 'const COLOR_SPREAD' "$EXT/notes.js" 2>/dev/null; then
+    pass "active (picks the free color with the most distant hue)"
+  else
+    fail "missing: run sticky-notes-patch again"
+  fi
+  if de=$("$HERE/sticky-notes-palette" 2>/dev/null); then
+    pass "distinguishable palette (minimum ΔE ${de%|*}, text contrast ${de#*|}:1)"
+  else
+    fail "palette hard to tell apart or to read (${de:-read failed}): run sticky-notes-patch again"
+  fi
+fi
+
+echo "7. Per-monitor position patch"
+if grep -q '_monitorIds' "$EXT/notes.js" 2>/dev/null \
+   && grep -q 'sanitizeHomes' "$EXT/model.js" 2>/dev/null; then
+  pass "active, keyed by monitor EDID identity"
+else
+  fail "missing: run sticky-notes-patch again"
+fi
+if grep -q 'GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800' "$EXT/notes.js" 2>/dev/null; then
+  pass "reconnection signals coalesced (800 ms)"
+else
+  fail "signals not coalesced: run sticky-notes-patch again"
+fi
+
+echo "8. Backup"
+if systemctl --user is-active --quiet sticky-notes-backup.timer; then
+  nxt=$(systemctl --user list-timers sticky-notes-backup.timer --no-pager 2>/dev/null | sed -n 2p | awk '{print $3}')
+  pass "timer active (next snapshot at $nxt)"
+else
+  fail "timer not active: systemctl --user enable --now sticky-notes-backup.timer"
+fi
+cnt=$(ls -1 "$BK"/notes-*.json 2>/dev/null | wc -l)
+if [ "$cnt" -gt 0 ]; then
+  pass "$cnt snapshots in $BK (latest: $(basename "$(ls -1 "$BK"/notes-*.json | tail -1)"))"
+else
+  fail "no snapshots: run sticky-notes-backup"
+fi
+
+echo "9. Google Keep mirror"
+if [ -x "$KEEP/venv/bin/python" ]; then
+  pass "$("$KEEP/venv/bin/python" -c 'import gkeepapi;print("gkeepapi "+gkeepapi.__version__)' 2>/dev/null) installed"
+else
+  fail "venv missing"
+fi
+if [ -f "$KEEP/credentials.json" ]; then
+  pass "signed in ($(python3 -c "import json;print(json.load(open('$KEEP/credentials.json'))['email'])" 2>/dev/null))"
+  n=$(python3 -c "import json;print(len(json.load(open('$KEEP/state.json')).get('pairs',{})))" 2>/dev/null)
+  pass "${n:-0} sticky notes paired with Keep notes"
+else
+  pend "not signed in: import a Google token (sticky-notes-configure my-config.json)"
+fi
+if [ -f "$KEEP/auth-expired.txt" ]; then
+  fail "the Google token stopped working on $(head -1 "$KEEP/auth-expired.txt"): sign in again"
+fi
+if systemctl --user is-active --quiet sticky-notes-keep-push.path; then
+  pass "instant push active (desktop -> Keep on save)"
+else
+  fail "instant push not active: systemctl --user enable --now sticky-notes-keep-push.path"
+fi
+if systemctl --user is-active --quiet sticky-notes-keep.timer; then
+  iv=$(grep -oP 'OnUnitActiveSec=\K\S+' "$HOME/.config/systemd/user/sticky-notes-keep.timer" 2>/dev/null)
+  pass "pull from Keep active every ${iv:-?}"
+else
+  fail "pull timer not active"
+fi
+
+echo "10. Shortcuts"
+for k in new-note toggle-notes; do
+  v=$(gsettings --schemadir "$EXT/schemas" get org.gnome.shell.extensions.sticky-notes "$k" 2>/dev/null)
+  [ -n "$v" ] && pass "$k = $v" || fail "$k not readable"
+done
+
+echo
+printf 'Result: %d ok, %d pending, %d problems\n' "$ok" "$wait" "$ko"
+[ "$ko" -gt 0 ] && exit 1
+[ "$wait" -gt 0 ] && exit 2
+exit 0

@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Imports the configuration from a JSON file once, and remembers it.
+
+  sticky-notes-configure my-config.json     import (see config.example.json)
+  sticky-notes-configure --show             saved settings, secrets masked
+  sticky-notes-configure --get KEY [DEFAULT]   for scripts
+
+Where the data goes:
+  ~/.config/sticky-notes-kit/config.json              settings (mode 600)
+  ~/.local/share/sticky-notes-keep/credentials.json   master token (mode 600)
+
+Empty fields and untouched example placeholders are ignored, so importing a
+partial file never erases what is already saved. After the import the source
+file is no longer needed and can be deleted.
+"""
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+CONFIG = pathlib.Path.home() / '.config/sticky-notes-kit/config.json'
+KEEP = pathlib.Path.home() / '.local/share/sticky-notes-keep'
+# Google tokens never go through CONFIG: `sticky-notes-keep login` handles them.
+FIELDS = {
+    'google': ('email',),
+    'keep': ('label',),
+    'backup': ('folder',),
+    'obsidian': ('folder',),
+    'reviewer': ('engine', 'model', 'text_language', 'native_language',
+                 'explanation_language', 'reports_folder', 'anthropic_api_key'),
+}
+TOKENS = ('oauth_token', 'master_token')
+
+
+def load(path):
+    try:
+        data = json.loads(path.read_text())
+    except OSError as exc:
+        sys.exit(f'cannot read {path}: {exc.strerror}')
+    except ValueError as exc:
+        sys.exit(f'{path} is not valid JSON: {exc}')
+    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+        sys.exit(f'{path}: expected an object split into sections, like config.example.json')
+    return data
+
+
+def is_set(value):
+    return (isinstance(value, str) and value.strip()
+            and 'PASTE_COOKIE_HERE' not in value and not value.endswith('@example.com'))
+
+
+def write_private(path, data):
+    """The file is created with mode 600: never readable by others, not even briefly."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+    tmp.replace(path)
+
+
+def import_file(path):
+    new = load(path)
+    for section, fields in new.items():
+        known = FIELDS.get(section, ()) + (TOKENS if section == 'google' else ())
+        for field in fields:
+            if field not in known:
+                sys.exit(f'unknown field: {section}.{field} (see config.example.json)')
+
+    saved = load(CONFIG) if CONFIG.is_file() else {}
+    for section, fields in FIELDS.items():
+        for field in fields:
+            value = new.get(section, {}).get(field)
+            if is_set(value):
+                saved.setdefault(section, {})[field] = value.strip()
+    write_private(CONFIG, saved)
+    print(f'  settings saved to {CONFIG}')
+
+    if not any(is_set(new.get('google', {}).get(t)) for t in TOKENS):
+        print('  no Google token in the file: Keep credentials unchanged')
+        return 0
+    if not (KEEP / 'venv/bin/python').is_file():
+        sys.exit('  the Keep module is not installed: run ./install.sh and try again')
+    # Pass the path, not the token: command arguments are visible in `ps`.
+    code = subprocess.run([str(KEEP / 'venv/bin/python'), str(KEEP / 'sync.py'),
+                           'login', '--file', str(path.resolve())]).returncode
+    if code == 0:
+        print(f'  done: you can delete {path} now, it still contains the token')
+    return code
+
+
+def show():
+    data = load(CONFIG) if CONFIG.is_file() else {}
+    if data.get('reviewer', {}).get('anthropic_api_key'):
+        data['reviewer']['anthropic_api_key'] = '********'
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    print(f'Keep credentials: {"present" if (KEEP / "credentials.json").is_file() else "missing"}')
+    return 0
+
+
+def get(key, default=''):
+    section, _, field = key.partition('.')
+    data = load(CONFIG) if CONFIG.is_file() else {}
+    print(os.path.expanduser(data.get(section, {}).get(field) or default))
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ['--show']:
+        return show()
+    if len(args) in (2, 3) and args[0] == '--get':
+        return get(*args[1:])
+    if len(args) == 1 and not args[0].startswith('-'):
+        return import_file(pathlib.Path(args[0]))
+    print(__doc__)
+    return 0 if args in (['-h'], ['--help']) else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

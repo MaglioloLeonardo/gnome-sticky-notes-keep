@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Writing reviewer window: shows the corrections, the corrected text and the
+statistics. Works from a key press, with no terminal and no notifications.
+
+  writing-reviewer-gui              correct the selection and show the result
+  writing-reviewer-gui --text "…"   correct the given text
+  writing-reviewer-gui --stats
+"""
+
+import argparse
+import collections
+import importlib.machinery
+import importlib.util
+import pathlib
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Adw, GLib, Gdk, Gtk  # noqa: E402
+
+REVIEWER = pathlib.Path.home() / '.local/bin/writing-reviewer'
+
+
+def load_reviewer():
+    """Reuses the command line logic: one engine, one log, one taxonomy."""
+    loader = importlib.machinery.SourceFileLoader('writing_reviewer', str(REVIEWER))
+    spec = importlib.util.spec_from_loader('writing_reviewer', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+R = load_reviewer()
+
+LABELS = {
+    'article': 'Articles (a / the)',
+    'preposition': 'Prepositions',
+    'verb_tense': 'Verb tenses',
+    'subject_verb_agreement': 'Subject-verb agreement',
+    'false_friend': 'False friends',
+    'gerund_infinitive': 'Gerund or infinitive',
+    'uncountable_plural': 'Plurals and uncountables',
+    'word_order': 'Word order',
+    'collocation': 'Collocations',
+    'relative_pronoun': 'Relative pronouns',
+    'conditional': 'Conditionals',
+    'punctuation': 'Punctuation',
+    'other': 'Other',
+}
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, window_title):
+        super().__init__(application=app, title=window_title,
+                         default_width=620, default_height=560)
+        self.toast = Adw.ToastOverlay()
+        self.set_content(self.toast)
+
+        self.header = Adw.HeaderBar()
+        self.page = Adw.PreferencesPage()
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.box.append(self.header)
+        self.box.append(self.page)
+        self.page.set_vexpand(True)
+        self.toast.set_child(self.box)
+        # Walking the children does not empty an Adw.PreferencesPage: get_first_child
+        # returns the inner container, not the groups. Keep them in a list.
+        self._groups = []
+
+    def notify_user(self, text):
+        self.toast.add_toast(Adw.Toast(title=text, timeout=3))
+
+    def add_group(self, group):
+        self.page.add(group)
+        self._groups.append(group)
+        return group
+
+    def clear(self):
+        for group in self._groups:
+            self.page.remove(group)
+        self._groups.clear()
+
+
+class Correction(Window):
+    def __init__(self, app, text):
+        super().__init__(app, 'Writing reviewer')
+        self.text = text
+        self.corrected = ''
+
+        self.copy = Gtk.Button(label='Copy corrected text', sensitive=False)
+        self.copy.add_css_class('suggested-action')
+        self.copy.connect('clicked', self._on_copy)
+        self.header.pack_end(self.copy)
+
+        group = Adw.PreferencesGroup(title='Reviewing')
+        self.spinner = Gtk.Spinner(spinning=True, height_request=48)
+        group.add(self.spinner)
+        self.add_group(group)
+
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self):
+        try:
+            result = R.correct_text(self.text)
+        except Exception as exc:                       # noqa: BLE001
+            GLib.idle_add(self._error, str(exc))
+            return
+        GLib.idle_add(self._show, result)
+
+    def _error(self, message):
+        self.clear()
+        group = Adw.PreferencesGroup(title='It did not work')
+        row = Adw.ActionRow(title=message, subtitle='Nothing was corrected or logged')
+        row.set_title_lines(0)
+        row.set_subtitle_lines(0)
+        group.add(row)
+        if 'logged in' in message:
+            fix = Adw.ActionRow(
+                title='Run <tt>claude</tt> in a terminal, then <tt>/login</tt>',
+                subtitle='Needed only once')
+            fix.set_use_markup(True)
+            group.add(fix)
+        self.add_group(group)
+        return False
+
+    def _show(self, result):
+        self.clear()
+        errors, self.corrected = result['errors'], result['corrected']
+
+        if errors:
+            counts = collections.Counter(e['type'] for e in errors)
+            summary = ', '.join(f'{LABELS.get(t, t)} ×{n}' if n > 1 else LABELS.get(t, t)
+                                  for t, n in counts.most_common())
+            discarded = result.get('discarded', 0)
+            if discarded:
+                summary += f"  ·  {discarded} typos or doubtful cases discarded"
+            group = Adw.PreferencesGroup(
+                title=f"{len(errors)} correction{'' if len(errors) == 1 else 's'}",
+                description=summary)
+            for e in errors:
+                row = Adw.ActionRow(
+                    title=f"<s>{GLib.markup_escape_text(e.get('from', ''))}</s>  →  "
+                          f"<b>{GLib.markup_escape_text(e.get('to', ''))}</b>",
+                    subtitle=e.get('explanation', ''))
+                row.set_use_markup(True)
+                row.set_title_lines(0)
+                row.set_subtitle_lines(0)
+                label = Gtk.Label(label=LABELS.get(e['type'], e['type']))
+                label.add_css_class('dim-label')
+                label.add_css_class('caption')
+                row.add_prefix(label)
+                group.add(row)
+            self.add_group(group)
+        else:
+            group = Adw.PreferencesGroup(title='No clear mistakes')
+            discarded = result.get('discarded', 0)
+            group.add(Adw.ActionRow(
+                title='The text is fine',
+                subtitle=(f'{discarded} typos or doubtful cases discarded'
+                          if discarded else 'Nothing to report')))
+            self.add_group(group)
+
+        if self.corrected:
+            group = Adw.PreferencesGroup(title='Corrected text')
+            view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, editable=False,
+                                 top_margin=8, bottom_margin=8,
+                                 left_margin=8, right_margin=8)
+            view.get_buffer().set_text(self.corrected)
+            frame = Gtk.Frame(child=view)
+            frame.set_size_request(-1, 140)
+            group.add(frame)
+            self.add_group(group)
+            self.copy.set_sensitive(True)
+            self._on_copy(None)
+            self.notify_user('Corrected text in the clipboard')
+        return False
+
+    def _on_copy(self, _button):
+        Gdk.Display.get_default().get_clipboard().set(self.corrected)
+        if _button is not None:
+            self.notify_user('Copied')
+
+
+class Statistics(Window):
+    def __init__(self, app, days):
+        super().__init__(app, 'Writing reviewer — statistics')
+        entries = R.read_log(days)
+        counts = collections.Counter(e['type'] for v in entries for e in v.get('errors', []))
+        words = sum(v.get('words', 0) for v in entries)
+
+        head = Adw.PreferencesGroup(
+            title=f'Last {days} days',
+            description=f"{len(entries)} texts, {words} words, {sum(counts.values())} mistakes"
+                        + (f' — {sum(counts.values()) / words * 100:.1f} per 100 words'
+                           if words else ''))
+        self.add_group(head)
+
+        if not counts:
+            head.add(Adw.ActionRow(title='Empty log',
+                                    subtitle='Select some text and press Super+Alt+R'))
+            return
+
+        group = Adw.PreferencesGroup(title='By type')
+        top = counts.most_common(1)[0][1]
+        for kind, n in counts.most_common():
+            row = Adw.ActionRow(title=LABELS.get(kind, kind))
+            bar = Gtk.LevelBar(min_value=0, max_value=top, value=n,
+                                 width_request=200, valign=Gtk.Align.CENTER)
+            row.add_suffix(bar)
+            row.add_suffix(Gtk.Label(label=str(n), width_chars=3))
+            group.add(row)
+        self.add_group(group)
+
+        if len(entries) >= 6:
+            half = len(entries) // 2
+            a = collections.Counter(e['type'] for v in entries[:half] for e in v.get('errors', []))
+            b = collections.Counter(e['type'] for v in entries[half:] for e in v.get('errors', []))
+            changes = [(t, b[t] - a[t]) for t in set(a) | set(b) if b[t] != a[t]]
+            if changes:
+                group = Adw.PreferencesGroup(
+                    title='Trend', description='Second half of the period against the first')
+                for kind, delta in sorted(changes, key=lambda c: c[1]):
+                    row = Adw.ActionRow(title=LABELS.get(kind, kind))
+                    sign = Gtk.Label(label=f'{delta:+d}')
+                    sign.add_css_class('success' if delta < 0 else 'error')
+                    row.add_suffix(sign)
+                    group.add(row)
+                self.add_group(group)
+
+
+class App(Adw.Application):
+    def __init__(self, args):
+        super().__init__(application_id='io.github.writing_reviewer.Gui')
+        self.args = args
+
+    def do_activate(self):
+        if self.args.stats:
+            Statistics(self, self.args.days).present()
+            return
+        text = self.args.text or R.selection()
+        if not text.strip():
+            window = Window(self, 'Writing reviewer')
+            group = Adw.PreferencesGroup(title='Nothing to correct')
+            group.add(Adw.ActionRow(title='Select some text and press the shortcut again'))
+            window.add_group(group)
+            window.present()
+            return
+        Correction(self, text).present()
+
+
+def trace(message):
+    """Logs every start, to tell 'the shortcut does not fire' from 'it fires but
+    no window shows up', which are different problems."""
+    import datetime
+    path = pathlib.Path.home() / '.local/share/writing-reviewer/starts.log'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as fh:
+        fh.write(f'{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {message}\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--text')
+    parser.add_argument('--stats', action='store_true')
+    parser.add_argument('--days', type=int, default=30)
+    args = parser.parse_args()
+    which = 'statistics' if args.stats else ('given text' if args.text else 'selection')
+    selected = '' if args.stats else (args.text or R.selection())
+    trace(f'start: {which}, {len(selected.split())} words selected')
+    return App(args).run([])
+
+
+if __name__ == '__main__':
+    sys.exit(main())

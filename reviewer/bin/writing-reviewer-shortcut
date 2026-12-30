@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Corrects the selection and sums it up in a notification: from a key press
+# there is no terminal to read the output in.
+set -uo pipefail
+OUT=$("$HOME/.local/bin/writing-reviewer" correct 2>&1); RC=$?
+CLEAN=$(printf '%s' "$OUT" | sed 's/\x1b\[[0-9;]*m//g')
+if [ "$RC" -ne 0 ]; then
+  notify-send -u critical -i dialog-error "Writing reviewer" "$(printf '%s' "$CLEAN" | tail -3)"
+  exit "$RC"
+fi
+TITLE=$(printf '%s' "$CLEAN" | head -1)
+BODY=$(printf '%s' "$CLEAN" | sed -n '2,7p')
+notify-send -i tools-check-spelling "Writing reviewer — $TITLE" "$BODY"

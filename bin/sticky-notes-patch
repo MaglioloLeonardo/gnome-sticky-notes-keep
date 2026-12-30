@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Local patches for the Sticky Notes extension.
+
+  positions/*   each note remembers one position per monitor configuration, so
+                unplugging a screen no longer destroys the original layout
+  colors/*      a new note takes the first free color (extension up to v8)
+  palette/*     a more distinguishable palette (extension up to v8)
+  checkboxes/*  Backspace no longer eats the wrong checkbox
+  obsidian/*    a ribbon button sends the note to an Obsidian vault
+  tab/*         Tab and Shift+Tab indent list items
+  monitors/*    coalesces the burst of signals fired on reconnection
+
+Idempotent: run it again after every extension update.
+"""
+
+import os
+import pathlib
+import shutil
+import sys
+
+# STICKY_EXT applies the patches to a copy, to try a clean install without
+# touching the extension in use.
+EXT = pathlib.Path(os.environ.get(
+    'STICKY_EXT',
+    pathlib.Path.home() / '.local/share/gnome-shell/extensions/sticky-notes@johanan.in'))
+
+SANITIZE_HOMES = r'''// Positions per monitor configuration: {"<layout key>": {x, y, seen}}.
+// Drops anything that is not a pair of integers, so a tampered file cannot
+// inject odd values into the placement code.
+function sanitizeHomes(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return out;
+    for (const [key, value] of Object.entries(raw)) {
+        if (typeof key !== 'string' || !key.length || key.length > 400)
+            continue;
+        if (!value || typeof value !== 'object')
+            continue;
+        if (!Number.isInteger(value.x) || !Number.isInteger(value.y))
+            continue;
+        out[key] = {
+            x: value.x,
+            y: value.y,
+            seen: Number.isInteger(value.seen) ? value.seen : 0,
+        };
+    }
+    return out;
+}
+
+'''
+
+HOME_METHODS = r'''    // Key of the current monitor configuration: the sorted set of EDID
+    // identities of the active monitors. Not the geometry (work areas change
+    // with the dock and offsets get reassigned), not the indices and not the
+    // connector names: both get renumbered.
+    _layoutKey() {
+        const ids = this._monitorIds();
+        if (ids.length > 0)
+            return ids.join('|');
+        return this._workAreas()
+            .map(area => `${area.x}:${area.y}:${area.w}:${area.h}`)
+            .sort()
+            .join('|');
+    }
+
+    // Stable identity of each active monitor: vendor, product and serial, the
+    // same three fields GNOME uses to index monitors.xml. Connector names are
+    // NOT enough: the same cables can come back as different DP-N after a
+    // reboot. Active monitors only, so unplugging one really changes the key.
+    _monitorIds() {
+        try {
+            const ids = [];
+            for (const monitor of global.backend.get_monitor_manager().get_monitors()) {
+                if (!monitor.is_active())
+                    continue;
+                const parts = [monitor.get_vendor(), monitor.get_product(), monitor.get_serial()]
+                    .map(part => (part ?? '').trim())
+                    .filter(part => part.length > 0);
+                if (parts.length > 0)
+                    ids.push(parts.join('~'));
+                else if (monitor.is_builtin())
+                    ids.push('builtin');
+                else
+                    ids.push(monitor.get_connector() ?? 'unknown');
+            }
+            return ids.sort();
+        } catch (error) {
+            if (!this._warnedMonitors) {
+                this._warnedMonitors = true;
+                console.warn(`Sticky Notes: cannot read monitor identities, using geometry: ${error}`);
+            }
+            return [];
+        }
+    }
+
+    // Restores the position saved for this configuration, if there is one.
+    // Otherwise leaves the note alone: the clamp will make it visible.
+    _applyHome(note) {
+        const saved = note.homes ? note.homes[this._layoutKey()] : null;
+        if (saved && Number.isInteger(saved.x) && Number.isInteger(saved.y)) {
+            note.x = saved.x;
+            note.y = saved.y;
+        }
+    }
+
+    // Records the current position for this configuration and leaves the other
+    // ones untouched. Keeps the HOME_LIMIT most recent.
+    _rememberHome(note) {
+        if (!note.homes || typeof note.homes !== 'object')
+            note.homes = {};
+        note.homes[this._layoutKey()] = {x: note.x, y: note.y, seen: Date.now()};
+        const keys = Object.keys(note.homes);
+        if (keys.length > HOME_LIMIT) {
+            keys.sort((a, b) => (note.homes[a].seen ?? 0) - (note.homes[b].seen ?? 0));
+            for (const stale of keys.slice(0, keys.length - HOME_LIMIT))
+                delete note.homes[stale];
+        }
+    }
+
+'''
+
+CLAMP_ALL_OLD = r'''    _clampAll() {
+        for (const view of this._views.values()) {
+            this._clampNote(view.note);
+            this._layout(view);
+        }
+    }
+'''
+
+CLAMP_ALL_NEW = r'''    _clampAll() {
+        for (const view of this._views.values()) {
+            this._applyHome(view.note);
+            this._clampNote(view.note);
+            this._rememberHome(view.note);
+            this._layout(view);
+        }
+    }
+'''
+
+PICK_COLOR = r'''    // The palette has 16 entries but only about 7 hue families, so walking the
+    // indices in order makes neighbours look alike from the sixth note on.
+    // COLOR_SPREAD is a farthest-point walk over the real hues: taking the
+    // first free color keeps a new note as distinct as possible.
+    _pickColor(id) {
+        const used = new Set(this._store.notes.map(note => note.color));
+        for (const candidate of COLOR_SPREAD) {
+            if (!used.has(candidate))
+                return candidate;
+        }
+        return Math.max(0, id - 1) % PALETTE.length;
+    }
+
+'''
+
+OBSIDIAN_METHODS = r'''    // The OSD, the same box the volume uses, shows even when notification
+    // banners are turned off.
+    _osd(message) {
+        Main.osdWindowManager.show(
+            -1, Gio.ThemedIcon.new('document-send-symbolic'), message, null, null);
+    }
+
+    // Folder chosen with sticky-notes-configure (obsidian.folder).
+    _obsidianFolder() {
+        const home = GLib.get_home_dir();
+        try {
+            const [, data] = GLib.file_get_contents(GLib.build_filenamev(
+                [home, '.config', 'sticky-notes-kit', 'config.json']));
+            const chosen = JSON.parse(new TextDecoder().decode(data)).obsidian?.folder;
+            if (typeof chosen === 'string' && chosen)
+                return chosen.replace(/^~(?=\/|$)/, home);
+        } catch (error) {
+            // No configuration: use the default folder.
+        }
+        return GLib.build_filenamev([home, 'ObsidianVaults', 'notes']);
+    }
+
+    // Writes the note as a Markdown file in the vault folder, named after its
+    // first line. If the file exists the content is appended after a separator,
+    // so sending twice never overwrites what was there.
+    _toObsidian(view) {
+        const text = view.note.text ?? '';
+        if (!text.trim()) {
+            this._osd('The note is empty');
+            return;
+        }
+        const title = (text.split('\n').find(line => line.trim()) ?? 'Sticky note')
+            .replace(/[\u2610\u2611\ufe0e\u2022]/g, '')
+            .replace(/[\/:*?"<>|#^\[\]]/g, '')
+            .trim()
+            .slice(0, 60) || 'Sticky note';
+        const folder = Gio.File.new_for_path(this._obsidianFolder());
+        try {
+            folder.make_directory_with_parents(null);
+        } catch (error) {
+            if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) {
+                this._osd(`Folder not created: ${error.message}`);
+                return;
+            }
+        }
+        const file = folder.get_child(`${title}.md`);
+        const now = GLib.DateTime.new_now_local().format('%Y-%m-%d %H:%M');
+        let body = text;
+        let existed = false;
+        try {
+            const [ok, previous] = file.load_contents(null);
+            if (ok) {
+                existed = true;
+                body = `${new TextDecoder().decode(previous).replace(/\s+$/, '')}\n\n---\n\n${text}`;
+            }
+        } catch (error) {
+            // Not there yet: it gets created below.
+        }
+        const header = existed
+            ? '' : `---\ncreated: ${now}\nsource: sticky-note\n---\n\n`;
+        try {
+            file.replace_contents(
+                new TextEncoder().encode(`${header}${body}\n`),
+                null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            this._osd(`${existed ? 'Appended to' : 'Created'} ${folder.get_basename()}/${title}.md`);
+        } catch (error) {
+            this._osd(`Write failed: ${error.message}`);
+        }
+    }
+
+'''
+
+LINE_MARK_OLD = r'''export function lineMark(line) {
+    const chars = Array.from(line);
+    if (!chars.length)
+        return null;
+    const first = chars[0];
+    if (first === BOX_OPEN || first === BOX_DONE) {
+        let n = 1;
+        if (chars[1] === TEXT_STYLE)
+            n += 1;
+        if (chars[n] === ' ')
+            n += 1;
+        return {kind: 'check', done: first === BOX_DONE, chars: n};
+    }
+    if (first === BULLET)
+        return {kind: 'bullet', chars: chars[1] === ' ' ? 2 : 1};
+    return null;
+}'''
+
+LINE_MARK_NEW = r'''export const INDENT = '    ';
+
+// Leading spaces of a line: the indent levels added with Tab.
+export function lineIndent(line) {
+    const chars = Array.from(line);
+    let n = 0;
+    while (chars[n] === ' ')
+        n += 1;
+    return n;
+}
+
+// `chars` counts from the START of the line, indent included: callers use it
+// as "length of the non-text part", so they keep working on indented lines.
+export function lineMark(line) {
+    const chars = Array.from(line);
+    if (!chars.length)
+        return null;
+    const indent = lineIndent(line);
+    const first = chars[indent];
+    if (first === BOX_OPEN || first === BOX_DONE) {
+        let n = indent + 1;
+        if (chars[n] === TEXT_STYLE)
+            n += 1;
+        if (chars[n] === ' ')
+            n += 1;
+        return {kind: 'check', done: first === BOX_DONE, chars: n};
+    }
+    if (first === BULLET)
+        return {kind: 'bullet', chars: chars[indent + 1] === ' ' ? indent + 2 : indent + 1};
+    return null;
+}
+
+// Adds or removes one indent level on the lines touched by the cursor or the
+// selection. The indent goes BEFORE the marker, so the checkbox stays the
+// first visible thing of the item.
+export function indentRange(text, from, to, delta) {
+    const chars = Array.from(text);
+    const limit = chars.length;
+    const a = Math.max(0, Math.min(from, limit));
+    const b = Math.max(0, Math.min(to, limit));
+    let start = Math.min(a, b);
+    let end = Math.max(a, b);
+    while (start > 0 && chars[start - 1] !== '\n')
+        start -= 1;
+    while (end < limit && chars[end] !== '\n')
+        end += 1;
+
+    const lines = chars.slice(start, end).join('').split('\n');
+    let firstShift = 0;
+    let totalShift = 0;
+    const shifted = lines.map((line, i) => {
+        const indent = lineIndent(line);
+        if (delta > 0) {
+            if (i === 0)
+                firstShift = INDENT.length;
+            totalShift += INDENT.length;
+            return INDENT + line;
+        }
+        const removed = Math.min(indent, INDENT.length);
+        if (i === 0)
+            firstShift = -removed;
+        totalShift -= removed;
+        return line.slice(removed);
+    });
+    if (totalShift === 0)
+        return null;
+    return {
+        text: chars.slice(0, start).join('') + shifted.join('\n') + chars.slice(end).join(''),
+        start: Math.max(start, a + (a <= b ? firstShift : totalShift)),
+        end: Math.max(start, b + (a <= b ? totalShift : firstShift)),
+    };
+}'''
+
+# name: (original, replacement)
+PALETTE = {
+    'sand': ('#f4edc4', '#f2e3a8'), 'blossom': ('#f6d6d8', '#fbb3b8'),
+    'mint': ('#d5f0e2', '#71e6a8'), 'sky': ('#d5e7f8', '#93bef0'),
+    'lilac': ('#e5dff6', '#ddcdea'), 'peach': ('#fde1ce', '#e7bb9a'),
+    'lemon': ('#f7f1b0', '#f2f17e'), 'cream': ('#f8f1e3', '#f4f1e9'),
+    'apricot': ('#f8d0b0', '#fabb52'), 'coral': ('#f8d2c8', '#fa9c80'),
+    'rose': ('#f6c6d0', '#ef94bb'), 'mauve': ('#ecd6e8', '#ee95e9'),
+    'iris': ('#ddd4f6', '#baa6de'), 'mist': ('#d4eef2', '#b4e8f8'),
+    'sage': ('#d5e6cc', '#bdeaa3'), 'aqua': ('#c9eee6', '#7de8e1'),
+}
+
+
+def swatch(name, color):
+    return f'.sticky-swatch.{name} {{ background-color: {color}; }}'
+
+
+CLAMP_AND_REMEMBER = ('        this._clampNote(note);\n',
+                      '        this._clampNote(note);\n        this._rememberHome(note);\n')
+NEW_NOTE = '            sizes: [],\n            workspace: this._workspace(),\n        };\n'
+COPIED_NOTE = ('            sizes: source.sizes.map(run => ({...run})),\n'
+               '            workspace: this._workspace(),\n        };\n')
+
+# (file, anchor, replacement, label[, marker]). When the marker is already in
+# the file the edit counts as done. Order matters: some edits hook onto code
+# that earlier ones insert.
+EDITS = [
+    ('notes.js', CLAMP_ALL_OLD, HOME_METHODS + CLAMP_ALL_NEW, 'positions/clamp-all', '_rememberHome'),
+    ('notes.js',
+     '        for (const note of store.notes)\n            this._clampNote(note);\n',
+     '        for (const note of store.notes) {\n'
+     '            this._applyHome(note);\n'
+     '            this._clampNote(note);\n'
+     '            this._rememberHome(note);\n'
+     '        }\n',
+     'positions/load'),
+    ('notes.js', NEW_NOTE + CLAMP_AND_REMEMBER[0], NEW_NOTE + CLAMP_AND_REMEMBER[1],
+     'positions/create'),
+    ('notes.js', COPIED_NOTE + CLAMP_AND_REMEMBER[0], COPIED_NOTE + CLAMP_AND_REMEMBER[1],
+     'positions/duplicate'),
+    ('notes.js',
+     '        this._clampNote(note);\n        note.workspace = this._workspace();\n',
+     '        this._applyHome(note);\n        this._clampNote(note);\n'
+     '        this._rememberHome(note);\n        note.workspace = this._workspace();\n',
+     'positions/restore-from-trash'),
+    ('notes.js',
+     "        if (drag.mode === 'resize')\n            view.note.expanded_h = view.note.h;\n",
+     "        if (drag.mode === 'resize')\n            view.note.expanded_h = view.note.h;\n"
+     "        if (drag.mode === 'move')\n            this._rememberHome(view.note);\n",
+     'positions/drag-end'),
+    ('notes.js', '            color: this._store.notes.length % PALETTE.length,',
+     '            color: this._pickColor(id),', 'colors/new-note'),
+    ('model.js', 'function normalizeNote(raw, workspace) {',
+     SANITIZE_HOMES + 'function normalizeNote(raw, workspace) {', 'positions/sanitize'),
+    ('model.js', '        workspace: storedSpace,\n',
+     '        workspace: storedSpace,\n        homes: sanitizeHomes(raw.homes),\n',
+     'positions/decode'),
+    ('model.js', '        workspace: item.workspace,\n',
+     '        workspace: item.workspace,\n        homes: item.homes ?? {},\n',
+     'positions/encode'),
+    ('model.js', '        sizes: [],\n        workspace,\n',
+     '        sizes: [],\n        workspace,\n        homes: {},\n', 'positions/welcome-note'),
+    ('notes.js', 'const HANDLE = 18;\n',
+     'const HANDLE = 18;\n'
+     '// How many monitor configurations to remember per note.\n'
+     'const HOME_LIMIT = 12;\n'
+     '// Color order that maximizes hue distance: see _pickColor.\n'
+     'const COLOR_SPREAD = [0, 11, 3, 2, 9, 8, 15, 7, 6, 10, 14, 4, 13, 5, 1, 12];\n',
+     'positions/constants', 'const HOME_LIMIT'),
+    ('notes.js', '    // Key of the current monitor configuration',
+     PICK_COLOR + '    // Key of the current monitor configuration',
+     'colors/pick', '_pickColor(id) {'),
+    *[('stylesheet.css', swatch(name, old), swatch(name, new), f'palette/{name}')
+      for name, (old, new) in PALETTE.items()],
+    ('notes.js', 'const PALE_INK = [154, 149, 142].map(',
+     'const PALE_INK = [110, 105, 100].map(', 'palette/done-gray'),
+    # Clutter reports the end of the text as -1.
+    ('notes.js',
+     '            const next = backspaceMarker(view.note.text, view.text.cursor_position);',
+     '            // Without _clampIndex the end-of-text -1 becomes 0 and Backspace\n'
+     '            // hits the marker of the FIRST line.\n'
+     '            const next = backspaceMarker(view.note.text,\n'
+     '                this._clampIndex(view, view.text.cursor_position));',
+     'checkboxes/backspace-at-end'),
+    ('format.js',
+     '    if (!mark || at - start > mark.chars)\n        return null;',
+     '    // at === start means the cursor is BEFORE the marker: Backspace must join\n'
+     '    // the line with the one above, not eat the checkbox.\n'
+     '    if (!mark || at - start > mark.chars || at === start)\n        return null;',
+     'checkboxes/backspace-at-line-start'),
+    ('ribbon.js',
+     "        this._add('zoom-out-symbolic', 'Smaller text', () => handlers.onSize(-1));",
+     "        this._add('document-send-symbolic', 'Send to Obsidian vault',\n"
+     "                  () => handlers.onObsidian());\n"
+     "        this._add('zoom-out-symbolic', 'Smaller text', () => handlers.onSize(-1));",
+     'obsidian/button'),
+    ('notes.js', '            onSize: delta => this._stepTextSize(view, delta),',
+     '            onSize: delta => this._stepTextSize(view, delta),\n'
+     '            onObsidian: () => this._toObsidian(view),', 'obsidian/handler'),
+    ('notes.js', '    _toggleStyle(view, bit) {',
+     OBSIDIAN_METHODS + '    _toggleStyle(view, bit) {', 'obsidian/write', '_toObsidian(view) {'),
+    ('format.js', LINE_MARK_OLD, LINE_MARK_NEW, 'tab/recognize-indent'),
+    ('format.js',
+     "    const mark = lineMark(chars.slice(lineStart, newlineAt).join(''));\n"
+     "    if (!mark)\n        return null;\n"
+     "    return mark.kind === 'bullet' ? bulletPrefix() : checkboxPrefix(false);",
+     "    const line = chars.slice(lineStart, newlineAt).join('');\n"
+     "    const mark = lineMark(line);\n"
+     "    if (!mark)\n        return null;\n"
+     "    // Carry the indent over, or every Enter sends the list back to the margin.\n"
+     "    const indent = ' '.repeat(lineIndent(line));\n"
+     "    return indent + (mark.kind === 'bullet' ? bulletPrefix() : checkboxPrefix(false));",
+     'tab/enter-keeps-indent'),
+    ('notes.js', '    inheritedStyle,\n', '    indentRange,\n    inheritedStyle,\n', 'tab/import'),
+    ('notes.js', '        if (key === Clutter.KEY_BackSpace && !control && !view.note.locked &&',
+     '        // Tab indents, Shift+Tab (ISO_Left_Tab) outdents. Stop the event, or\n'
+     '        // Tab would move the focus.\n'
+     '        if ((key === Clutter.KEY_Tab || key === Clutter.KEY_ISO_Left_Tab) &&\n'
+     '            !control && !view.note.locked) {\n'
+     '            const [from, to] = this._range(view);\n'
+     '            const result = indentRange(view.note.text, from, to,\n'
+     '                                       key === Clutter.KEY_Tab ? 1 : -1);\n'
+     '            if (result)\n'
+     '                this._commitText(view, result.text, result.end);\n'
+     '            return Clutter.EVENT_STOP;\n'
+     '        }\n'
+     '        if (key === Clutter.KEY_BackSpace && !control && !view.note.locked &&',
+     'tab/key'),
+    ('notes.js',
+     '    _onMonitors() {\n        this._whenReady(() => {\n            this._clampAll();\n'
+     '            this._applyVisibility();\n            this._scheduleSave();\n        });\n    }',
+     '    // A reconnection fires several signals in a row, and the first ones may\n'
+     '    // report a layout that is not final. Act once, on the settled one.\n'
+     '    _onMonitors() {\n'
+     '        if (this._monitorsId)\n            GLib.Source.remove(this._monitorsId);\n'
+     '        this._monitorsId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => {\n'
+     '            this._monitorsId = 0;\n            this._whenReady(() => {\n'
+     '                this._clampAll();\n                this._applyVisibility();\n'
+     '                this._scheduleSave();\n            });\n'
+     '            return GLib.SOURCE_REMOVE;\n        });\n    }',
+     'monitors/coalesce-signals'),
+    ('notes.js', '        this._menuManager = null;\n',
+     '        this._menuManager = null;\n'
+     '        if (this._monitorsId) {\n'
+     '            GLib.Source.remove(this._monitorsId);\n'
+     '            this._monitorsId = 0;\n        }\n',
+     'monitors/clear-timeout'),
+]
+
+# From v9 on, upstream moved the palette to colors.js and fixed Backspace at the
+# end of the text: a missing anchor there is expected, not an error.
+UP_TO_V8 = ('colors/new-note', 'palette/', 'checkboxes/backspace-at-end')
+
+# Comment left by the first, Italian release of these patches.
+LEGACY = 'Chiave della configurazione di monitor'
+
+
+def restore_legacy():
+    """Goes back to the originals if the Italian release of the patches is in."""
+    notes = EXT / 'notes.js'
+    if not notes.is_file() or LEGACY not in notes.read_text():
+        return
+    if not (EXT / 'notes.js.orig').is_file():
+        sys.exit('old patches found but no .orig files: reinstall the extension first')
+    for backup in EXT.glob('*.orig'):
+        shutil.copy2(backup, backup.with_suffix(''))
+    print('  older patches removed, originals restored')
+
+
+def main():
+    if not EXT.is_dir():
+        sys.exit(f'extension not found in {EXT}')
+    restore_legacy()
+
+    applied, already, skipped, failed = [], [], [], []
+    modern = (EXT / 'colors.js').is_file()
+    for name, old, new, label, *marker in EDITS:
+        path = EXT / name
+        if not path.is_file():
+            failed.append((label, f'{name} is missing'))
+            continue
+        text = path.read_text()
+        if new in text or (marker and marker[0] in text):
+            already.append(label)
+            continue
+        if text.count(old) != 1:
+            if modern and label.startswith(UP_TO_V8):
+                skipped.append(label)
+            else:
+                failed.append((label, f'anchor found {text.count(old)} times, expected 1'))
+            continue
+        backup = path.with_suffix(path.suffix + '.orig')
+        if not backup.exists():
+            shutil.copy2(path, backup)
+        path.write_text(text.replace(old, new, 1))
+        applied.append(label)
+
+    for label in already:
+        print(f'  = {label}: already applied')
+    if skipped:
+        print(f'  - {len(skipped)} patches skipped: only for extension v8 and older')
+    for label in applied:
+        print(f'  + {label}: applied')
+    for label, why in failed:
+        print(f'  ! {label}: NOT applied ({why})')
+
+    if failed:
+        print(f'\nThe extension has changed. Originals in {EXT}/*.orig')
+        return 1
+    if applied:
+        print('\nLog out and back in: on Wayland the shell does not hot-reload code.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

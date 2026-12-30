@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Checks that colors can be told apart: palette and rotation order are read
+from the installed files and measured in ΔE (CIE perceptual difference), with
+the author's original palette as a fixed reference. Extension v8 and older.
+
+Rule of thumb: below ΔE 10 two colors blur together at a glance, above 25 they
+are clearly different.
+"""
+
+import itertools
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+EXT = pathlib.Path.home() / '.local/share/gnome-shell/extensions/sticky-notes@johanan.in'
+NOTES, CSS = EXT / 'notes.js', EXT / 'stylesheet.css'
+
+NAMES = ['sand', 'blossom', 'mint', 'sky', 'lilac', 'peach', 'lemon', 'cream',
+         'apricot', 'coral', 'rose', 'mauve', 'iris', 'mist', 'sage', 'aqua']
+# The extension's original palette, fixed reference for the comparison.
+ORIGINAL = ['#f4edc4', '#f6d6d8', '#d5f0e2', '#d5e7f8', '#e5dff6', '#fde1ce',
+             '#f7f1b0', '#f8f1e3', '#f8d0b0', '#f8d2c8', '#f6c6d0', '#ecd6e8',
+             '#ddd4f6', '#d4eef2', '#d5e6cc', '#c9eee6']
+INK, PALE_DEFAULT = '#322f38', '#6e6964'
+
+
+def srgb(x):
+    return tuple(int(x[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def lin(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def lab(x):
+    r, g, b = map(lin, srgb(x))
+    X = r * 0.4124 + g * 0.3576 + b * 0.1805
+    Y = r * 0.2126 + g * 0.7152 + b * 0.0722
+    Z = r * 0.0193 + g * 0.1192 + b * 0.9505
+    f = lambda t: t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
+    fx, fy, fz = f(X / 0.95047), f(Y), f(Z / 1.08883)
+    return (116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz))
+
+
+def dE(a, b):
+    return sum((p - q) ** 2 for p, q in zip(lab(a), lab(b))) ** 0.5
+
+
+def contrast(a, b):
+    def lum(x):
+        r, g, b_ = map(lin, srgb(x))
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b_
+    l1, l2 = sorted((lum(a), lum(b)), reverse=True)
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def installed_palette():
+    css = CSS.read_text()
+    out = []
+    for name in NAMES:
+        m = re.search(rf'\.sticky-swatch\.{name}\s*\{{\s*background-color:\s*(#[0-9a-fA-F]{{6}})', css)
+        if not m:
+            sys.exit(f'{name} not found in the stylesheet')
+        out.append(m.group(1).lower())
+    return out
+
+
+def pale_ink():
+    m = re.search(r'const PALE_INK = \[(\d+), (\d+), (\d+)\]', NOTES.read_text())
+    return '#%02x%02x%02x' % tuple(int(g) for g in m.groups()) if m else PALE_DEFAULT
+
+
+def extract_method(name):
+    src = NOTES.read_text()
+    start = src.index(f'    {name}(')
+    depth, i, seen = 0, start, False
+    while i < len(src):
+        if src[i] == '{':
+            depth, seen = depth + 1, True
+        elif src[i] == '}':
+            depth -= 1
+            if seen and depth == 0:
+                return src[start:i + 1]
+        i += 1
+    sys.exit(f'method {name} not found')
+
+
+def real_sequence(count):
+    """Creates `count` notes in a row with the real _pickColor of the installed file."""
+    found = re.findall(r'const COLOR_SPREAD = (\[[^\]]*\]);', NOTES.read_text())
+    if len(found) != 1:
+        sys.exit(f'expected 1 COLOR_SPREAD declaration, found {len(found)}')
+    js = f'''
+const PALETTE = new Array(16);
+const COLOR_SPREAD = {found[0]};
+class Probe {{
+    constructor() {{ this._store = {{notes: []}}; }}
+{extract_method('_pickColor')}
+}}
+const p = new Probe(), out = [];
+for (let id = 1; id <= {count}; id++) {{
+    const c = p._pickColor(id);
+    out.push(c);
+    p._store.notes.push({{id, color: c}});
+}}
+print(JSON.stringify(out));
+'''
+    with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as fh:
+        fh.write(js)
+        path = fh.name
+    try:
+        done = subprocess.run(['gjs', '-m', path], capture_output=True, text=True, timeout=30)
+        if done.returncode:
+            sys.exit(done.stderr.strip() or 'gjs failed')
+        return json.loads(done.stdout.strip().splitlines()[-1])
+    finally:
+        pathlib.Path(path).unlink(missing_ok=True)
+
+
+def main():
+    fails = []
+
+    def check(name, cond, extra=''):
+        print(('  ok   ' if cond else '  FAIL ') + name + ('' if cond else f'  -> {extra}'))
+        if not cond:
+            fails.append(name)
+
+    if (EXT / 'colors.js').is_file():
+        print('From v9 on the extension manages the palette itself: nothing to check.')
+        return 0
+
+    current = installed_palette()
+    pale = pale_ink()
+    order = real_sequence(16)
+
+    def nearest(pal, colors, k):
+        return min(dE(pal[colors[k]], pal[colors[j]]) for j in range(k))
+
+    before = list(range(16))   # old scheme: indices in order, original palette
+    print('Perceptual distance from the most similar note already on screen\n')
+    print(f"{'note':>4}   {'before (indices, original palette)':<34} {'now':<22}")
+    print('-' * 64)
+    for k in range(1, 10):
+        print(f'{k + 1:>4}   {NAMES[before[k]]:<10} ΔE {nearest(ORIGINAL, before, k):5.1f}'
+              f'{"":<12} {NAMES[order[k]]:<10} ΔE {nearest(current, order, k):5.1f}')
+
+    p8 = min(nearest(ORIGINAL, before, k) for k in range(1, 8))
+    a8 = min(nearest(current, order, k) for k in range(1, 8))
+    p16 = min(nearest(ORIGINAL, before, k) for k in range(1, 16))
+    a16 = min(nearest(current, order, k) for k in range(1, 16))
+    print(f'\nup to 8 notes    before ΔE {p8:.1f}   now ΔE {a8:.1f}')
+    print(f'all 16           before ΔE {p16:.1f}   now ΔE {a16:.1f}')
+
+    print('\nChecks')
+    check('a single declaration of the order', True)
+    check('16 distinct colors in the first 16 notes', len(set(order)) == 16,
+          f'{len(set(order))} distinct')
+    check('up to 8 notes no pair below ΔE 25', a8 >= 25, f'ΔE {a8:.1f}')
+    check('even with 16 notes no pair below ΔE 18', a16 >= 18, f'ΔE {a16:.1f}')
+    check('at least 3 times better than the original up to 8 notes', a8 >= p8 * 3,
+          f'ΔE {a8:.1f} against {p8:.1f}')
+    pairs = sorted(dE(a, b) for a, b in itertools.combinations(current, 2))
+    check('the most similar pair in the whole palette is above ΔE 18', pairs[0] >= 18,
+          f'ΔE {pairs[0]:.1f}')
+
+    print('\nReadability')
+    worst_ink = min(contrast(INK, c) for c in current)
+    worst_pale = min(contrast(pale, c) for c in current)
+    check(f'text {INK} always above 4.5:1 (WCAG AA)', worst_ink >= 4.5, f'{worst_ink:.1f}:1')
+    check(f'text {INK} always above 6:1 (comfortable)', worst_ink >= 6.0, f'{worst_ink:.1f}:1')
+    check(f'gray of done items {pale} still visible (>1.8:1)', worst_pale >= 1.8,
+          f'{worst_pale:.1f}:1')
+
+    print('\nAll checks passed.' if not fails else f'\n{len(fails)} failed.')
+    return 1 if fails else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

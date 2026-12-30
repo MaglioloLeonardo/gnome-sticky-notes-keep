@@ -1,0 +1,8 @@
+[Unit]
+Description=Reapply the local patches after an extension update
+
+[Service]
+Type=oneshot
+# An update replaces the whole folder: wait for it to finish.
+ExecStartPre=/bin/sleep 5
+ExecStart=%h/.local/bin/sticky-notes-patch

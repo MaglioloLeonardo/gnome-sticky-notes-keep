@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Checks the ownership rule of the mirror against a fake Keep.
+
+The point to prove: a note created inside Keep is never read, changed, deleted
+or turned into a sticky note. Plus the four directions of the mirror for the
+notes that do start as sticky notes.
+"""
+
+import argparse
+import json
+import pathlib
+import sys
+import tempfile
+import types
+
+SYNC = pathlib.Path.home() / '.local/share/sticky-notes-keep/sync.py'
+
+fails = []
+
+
+def check(name, cond, extra=''):
+    print(('  ok   ' if cond else '  FAIL ') + name + ('' if cond else f'  -> {extra}'))
+    if not cond:
+        fails.append(name)
+
+
+# --------------------------------------------------------------------------- #
+# Fake Keep: records every access, to prove that unrelated notes are not even
+# looked at.
+
+class FakeNode:
+    def __init__(self, node_id, title='', text='', owner='keep'):
+        self.id = node_id
+        self.title = title
+        self.text = text
+        self.trashed = False
+        self.deleted = False
+        self.owner = owner          # 'keep' = created by hand by the user
+        self.labels = types.SimpleNamespace(add=lambda label: None)
+        self.writes = 0
+
+    def trash(self):
+        self.trashed = True
+        self.writes += 1
+
+    def __setattr__(self, name, value):
+        if name in ('title', 'text') and hasattr(self, 'writes'):
+            object.__setattr__(self, 'writes', self.writes + 1)
+        object.__setattr__(self, name, value)
+
+
+class FakeKeep:
+    nodes = {}
+    touched = set()
+    counter = 0
+
+    def authenticate(self, email, token, state=None, sync=True):
+        pass
+
+    def all(self):
+        return list(self.nodes.values())
+
+    def get(self, node_id):
+        FakeKeep.touched.add(node_id)
+        return self.nodes.get(node_id)
+
+    def find(self, **kwargs):
+        FakeKeep.touched.update(self.nodes)   # a find() touches everything
+        return list(self.nodes.values())
+
+    def findLabel(self, name, create=False):
+        return types.SimpleNamespace(name=name)
+
+    def createNote(self, title, text):
+        FakeKeep.counter += 1
+        node = FakeNode(f'keep-new-{FakeKeep.counter}', title, text, owner='desktop')
+        self.nodes[node.id] = node
+        return node
+
+    def sync(self, resync=False):
+        pass
+
+    def dump(self):
+        return {}
+
+
+def load_module(tmp):
+    """Loads sync.py with a fake gkeepapi and every path inside a temporary
+    folder, so the test never touches your Keep or your notes."""
+    sys.modules['gkeepapi'] = types.SimpleNamespace(Keep=FakeKeep)
+    spec = __import__('importlib.util', fromlist=['util']).spec_from_file_location('sync', SYNC)
+    mod = __import__('importlib.util', fromlist=['util']).module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.BASE = tmp
+    mod.STORE = tmp / 'notes.json'
+    mod.CRED = tmp / 'credentials.json'
+    mod.STATE = tmp / 'state.json'
+    mod.CONFLICTS = tmp / 'conflicts'
+    mod.CRED.write_text(json.dumps({'email': 'x@y.z', 'master_token': 'fake'}))
+    def fake_apply(texts, removals):
+        fresh = json.loads(mod.STORE.read_text())
+        for note in fresh.get('notes', []):
+            key = str(note['id'])
+            if key in texts:
+                note['text'], note['spans'], note['sizes'] = texts[key]
+        if removals:
+            fresh['notes'] = [n for n in fresh['notes']
+                               if str(n['id']) not in removals]
+        mod.STORE.write_text(json.dumps(fresh, indent=2))
+    mod.apply_local_changes = fake_apply
+    return mod
+
+
+def write_store(mod, notes, next_id=None):
+    mod.STORE.write_text(json.dumps({
+        'version': 1, 'hidden': False,
+        'next_id': next_id or (max([n['id'] for n in notes], default=0) + 1),
+        'notes': notes, 'trash': [],
+    }, indent=2))
+
+
+def read_notes(mod):
+    return json.loads(mod.STORE.read_text())['notes']
+
+
+def sync(mod):
+    return mod.cmd_sync(argparse.Namespace(dry_run=False))
+
+
+def main():
+    if not SYNC.is_file():
+        sys.exit(f'{SYNC} is missing')
+
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = pathlib.Path(raw)
+        mod = load_module(tmp)
+
+        # A note the user created INSIDE Keep, unrelated to the mirror.
+        unrelated = FakeNode('keep-my-private', 'Groceries', 'milk, bread', owner='keep')
+        FakeKeep.nodes = {unrelated.id: unrelated}
+        FakeKeep.touched = set()
+
+        print('Ownership rule')
+        write_store(mod, [{'id': 1, 'x': 10, 'y': 10, 'w': 230, 'h': 180,
+                           'color': 0, 'text': 'born on the desktop', 'spans': [], 'sizes': [],
+                           'workspace': 0, 'homes': {}}])
+        sync(mod)
+        check('a note created in Keep does not become a sticky note',
+              len(read_notes(mod)) == 1, f'{len(read_notes(mod))} sticky notes')
+        check('a note created in Keep is never read',
+              unrelated.id not in FakeKeep.touched, sorted(FakeKeep.touched))
+        check('a note created in Keep is never written',
+              unrelated.writes == 0, unrelated.writes)
+        check('the sticky note was created in Keep',
+              any(n.owner == 'desktop' for n in FakeKeep.nodes.values()))
+
+        pair = json.loads(mod.STATE.read_text())['pairs']['1']
+        twin = FakeKeep.nodes[pair['keep_id']]
+
+        print('\nThe four directions, paired notes only')
+        notes = read_notes(mod)
+        notes[0]['text'] = 'edited on the desktop'
+        write_store(mod, notes)
+        sync(mod)
+        check('local edit -> pushed to Keep',
+              twin.text == 'edited on the desktop', twin.text)
+
+        twin.text = 'edited in Keep'
+        sync(mod)
+        check('edit in Keep -> pulled to the desktop',
+              read_notes(mod)[0]['text'] == 'edited in Keep', read_notes(mod)[0]['text'])
+
+        twin.trash()
+        sync(mod)
+        check('Keep note trashed -> sticky note removed',
+              read_notes(mod) == [], read_notes(mod))
+
+        write_store(mod, [{'id': 7, 'x': 10, 'y': 10, 'w': 230, 'h': 180,
+                           'color': 0, 'text': 'to delete', 'spans': [], 'sizes': [],
+                           'workspace': 0, 'homes': {}}], next_id=8)
+        sync(mod)
+        new_id = json.loads(mod.STATE.read_text())['pairs']['7']['keep_id']
+        write_store(mod, [], next_id=8)
+        sync(mod)
+        check('sticky note deleted -> Keep note trashed',
+              FakeKeep.nodes[new_id].trashed, FakeKeep.nodes[new_id].trashed)
+
+        print('\nFormatting: styles survive edits made in Keep')
+        TITLE = 'Things to buy for the next picnic:'
+        body = TITLE + '\n\nThink about a refinement of the menu.'
+        bold = [{'start': 0, 'end': 34, 'style': 1}]
+        for name, new, expected in (
+            ('identical text', body, (0, 34)),
+            ('word changed in the body', body.replace('refinement', 'rethinking'), (0, 34)),
+            ('sentence added at the end', body + ' And send it.', (0, 34)),
+            ('line inserted before the title', 'URGENT!\n' + body, (8, 42)),
+            ('shortened title', 'Things for the next picnic:' + body[34:], (0, 27)),
+            ('completely different text', 'Other.', None),
+        ):
+            out = mod.remap_spans(bold, body, new)
+            got = (out[0]['start'], out[0]['end']) if out else None
+            check(f'{name}: span {got}', got == expected, f'expected {expected}')
+            if out:
+                check(f'{name}: still covers the title',
+                      new[out[0]['start']:out[0]['end']].strip().endswith('picnic:'),
+                      repr(new[out[0]['start']:out[0]['end']]))
+
+        print('\nFull round: edit from Keep without losing the bold')
+        write_store(mod, [{'id': 30, 'x': 10, 'y': 10, 'w': 230, 'h': 180,
+                           'color': 0, 'text': body, 'spans': list(bold),
+                           'sizes': [], 'workspace': 0, 'homes': {}}], next_id=31)
+        sync(mod)
+        kid = json.loads(mod.STATE.read_text())['pairs']['30']['keep_id']
+        FakeKeep.nodes[kid].text = body.replace('refinement', 'rethinking')
+        sync(mod)
+        after = read_notes(mod)[0]
+        check('the text arrived from Keep', 'rethinking' in after['text'], after['text'][:40])
+        check('the bold was NOT wiped', after['spans'] == bold, after['spans'])
+
+        print('\nRace: a note moved DURING the sync')
+        write_store(mod, [{'id': 40, 'x': 100, 'y': 100, 'w': 230, 'h': 180,
+                           'color': 0, 'text': 'before', 'spans': [], 'sizes': [],
+                           'workspace': 0, 'homes': {}}], next_id=41)
+        sync(mod)
+        kid40 = json.loads(mod.STATE.read_text())['pairs']['40']['keep_id']
+        FakeKeep.nodes[kid40].text = 'changed from Keep'
+        # The user moves the note while the round is running: simulated by writing
+        # the new position to the file before the changes are applied.
+        original = mod.read_store
+        def read_and_move():
+            data = original()
+            # after the first read of the round, the note is moved
+            moved = json.loads(mod.STORE.read_text())
+            moved['notes'][0]['x'], moved['notes'][0]['y'] = 999, 888
+            moved['notes'][0]['color'] = 9          # changed by hand: coral
+            moved['notes'][0]['w'], moved['notes'][0]['h'] = 640, 480
+            mod.STORE.write_text(json.dumps(moved, indent=2))
+            mod.read_store = original
+            return data
+        mod.read_store = read_and_move
+        sync(mod)
+        mod.read_store = original
+        final = read_notes(mod)[0]
+        check('the new text arrived', final['text'] == 'changed from Keep', final['text'])
+        check('the new position was NOT reverted',
+              (final['x'], final['y']) == (999, 888), (final['x'], final['y']))
+        check('the color picked by hand was NOT reverted',
+              final['color'] == 9, final['color'])
+        check('the size set by hand was NOT reverted',
+              (final['w'], final['h']) == (640, 480), (final['w'], final['h']))
+
+        print('\nAnd the unrelated note, after all this')
+        check('was never touched',
+              unrelated.writes == 0 and not unrelated.trashed and unrelated.text == 'milk, bread',
+              f'writes={unrelated.writes} trashed={unrelated.trashed} text={unrelated.text!r}')
+        check('never entered the pairs',
+              unrelated.id not in {p['keep_id']
+                                  for p in json.loads(mod.STATE.read_text())['pairs'].values()})
+
+    print('\nAll checks passed.' if not fails else f'\n{len(fails)} failed.')
+    return 1 if fails else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

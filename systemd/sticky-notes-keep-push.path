@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the sticky notes store to push changes to Keep right away
+
+[Path]
+PathChanged=%h/.local/share/sticky-notes/notes.json
+Unit=sticky-notes-keep-push.service
+
+[Install]
+WantedBy=paths.target

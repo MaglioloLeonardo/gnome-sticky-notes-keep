@@ -1,0 +1,9 @@
+[Unit]
+Description=Push freshly saved changes to Keep
+
+[Service]
+Type=oneshot
+# Coalesce the burst of saves while you type: the extension saves 400 ms after
+# each edit, this waits for you to stop.
+ExecStartPre=/bin/sleep 2
+ExecStart=%h/.local/bin/sticky-notes-keep sync

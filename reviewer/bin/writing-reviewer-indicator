@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Writing reviewer panel icon, with a drop-down menu.
+
+Needs (already there on Ubuntu GNOME):
+    sudo apt install gir1.2-ayatanaappindicator3-0.1
+
+WHY THE GTK-3 VARIANT AND NOT THE GLIB ONE, despite the deprecation warning:
+the ubuntu-appindicators extension reads menus through `com.canonical.dbusmenu`.
+The GLib variant exports `org.gtk.Menus` instead, so the icon shows up but its
+menu never opens.
+"""
+
+import importlib.machinery
+import importlib.util
+import pathlib
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version('Gtk', '3.0')
+
+Ayatana = None
+for namespace in ('AyatanaAppIndicator3', 'AppIndicator3'):
+    try:
+        gi.require_version(namespace, '0.1')
+        Ayatana = getattr(__import__('gi.repository', fromlist=[namespace]), namespace)
+        break
+    except (ValueError, ImportError, AttributeError):
+        continue
+
+from gi.repository import GLib, Gtk  # noqa: E402
+
+BIN = pathlib.Path.home() / '.local/bin'
+REVIEWER = BIN / 'writing-reviewer'
+ICON = 'accessories-dictionary-symbolic'
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader('writing_reviewer', str(REVIEWER))
+    spec = importlib.util.spec_from_loader('writing_reviewer', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def launch(*args):
+    subprocess.Popen([str(a) for a in args],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Indicator:
+    def __init__(self, reviewer):
+        self.R = reviewer
+        self.ind = Ayatana.Indicator.new(
+            'writing-reviewer', ICON, Ayatana.IndicatorCategory.APPLICATION_STATUS)
+        self.ind.set_title('Writing reviewer')
+
+        self.menu = Gtk.Menu()
+        self.summary = self._item('', None, active=False)
+        self._separator()
+        self._item('Correct the selection      Super+Alt+R',
+                   lambda _: launch(BIN / 'writing-reviewer-gui'))
+        self._item('Statistics', lambda _: launch(BIN / 'writing-reviewer-gui', '--stats'))
+        self._separator()
+        self._item('Generate the report now', self._report)
+        self._item('Open the reports folder', self._open_folder)
+        self._separator()
+        self._item('Quit', lambda _: Gtk.main_quit())
+        self.menu.show_all()
+        self.ind.set_menu(self.menu)
+
+        # Secondary click: the main action, without opening the menu.
+        self.ind.set_secondary_activate_target(self.menu.get_children()[2])
+        self.ind.set_status(Ayatana.IndicatorStatus.ACTIVE)
+
+        self._refresh()
+        GLib.timeout_add_seconds(120, self._refresh)
+
+    def _item(self, text, action, active=True):
+        item = Gtk.MenuItem(label=text)
+        if action is not None:
+            item.connect('activate', action)
+        item.set_sensitive(active)
+        self.menu.append(item)
+        return item
+
+    def _separator(self):
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+    def _refresh(self, text=None):
+        if text is None:
+            entries = self.R.read_log(30)
+            if entries:
+                errors = sum(len(v.get('errors', [])) for v in entries)
+                text = f'{len(entries)} texts, {errors} mistakes in 30 days'
+            else:
+                text = 'No corrections recorded'
+        self.summary.set_label(text)
+        return True
+
+    def _report(self, _item):
+        self._refresh('Preparing the report…')
+        threading.Thread(target=self._report_in_background, daemon=True).start()
+
+    def _report_in_background(self):
+        done = subprocess.run([str(REVIEWER), 'report', '--days', '30'],
+                              capture_output=True, text=True)
+        clean = re.sub(r'\x1b\[[0-9;]*m', '', done.stdout or '')
+        found = re.search(r'(/\S+\.md)', clean)
+        GLib.idle_add(self._report_ready, found.group(1) if found else None,
+                      (done.stderr or '').strip())
+
+    def _report_ready(self, path, error):
+        if path:
+            launch('xdg-open', path)
+            self._refresh()
+        else:
+            self._refresh(f'Report failed: {error[:50]}')
+        return False
+
+    def _open_folder(self, _item):
+        folder = pathlib.Path(self.R.config()['reports_folder']).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        launch('xdg-open', folder)
+
+
+def main():
+    if Ayatana is None:
+        print('AppIndicator typelib missing. Install it with:\n'
+              '  sudo apt install gir1.2-ayatanaappindicator3-0.1',
+              file=sys.stderr)
+        return 1
+    # Keep the reference: without it Python collects the object, and the
+    # indicator with it.
+    indicator = Indicator(load())
+    Gtk.main()
+    del indicator
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

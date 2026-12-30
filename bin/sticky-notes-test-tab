@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Checks on Tab indentation: marker recognized after indenting, indent carried
+over by Enter, interaction with Backspace, multi-line selection. Uses the real
+functions in format.js."""
+
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+EXT = pathlib.Path.home() / '.local/share/gnome-shell/extensions/sticky-notes@johanan.in'
+JS = r'''import {indentRange, lineMark, lineIndent, listContinuation, backspaceMarker, INDENT}
+  from '%(ext)s/format.js';
+const BOX = '☐';
+let fail = 0;
+const ck = (n, c, e) => { print((c?'  ok   ':'  FAIL ')+n+(c?'':'  -> '+e)); if(!c) fail++; };
+
+const line = BOX + ' First';
+const T = 'Title:\n' + line + '\n' + BOX + ' Second';
+
+// Tab on the first checkbox line (cursor inside the text)
+const r1 = indentRange(T, 10, 10, 1);
+ck('Tab indents the line', r1 && r1.text.split('\n')[1] === INDENT + line,
+   r1 ? JSON.stringify(r1.text.split('\n')[1]) : 'null');
+ck('the marker is still recognized after indenting',
+   r1 && lineMark(r1.text.split('\n')[1])?.kind === 'check',
+   JSON.stringify(r1 && lineMark(r1.text.split('\n')[1])));
+ck('lineIndent reports the indent',
+   r1 && lineIndent(r1.text.split('\n')[1]) === 4,
+   r1 && lineIndent(r1.text.split('\n')[1]));
+ck('the cursor moves with the indent', r1 && r1.end === 14, r1 && r1.end);
+
+// Shift+Tab goes back
+const r2 = indentRange(r1.text, 14, 14, -1);
+ck('Shift+Tab removes the indent', r2 && r2.text === T, r2 ? 'different' : 'null');
+ck('Shift+Tab on an unindented line does nothing', indentRange(T, 10, 10, -1) === null, 'it acted');
+
+// Enter keeps the level
+const indented = r1.text;
+const at = indented.indexOf('First') + 5;
+const cont = listContinuation(indented.slice(0, at) + '\n' + indented.slice(at), at);
+ck('Enter on an indented item keeps the indent',
+   typeof cont === 'string' && cont.startsWith(INDENT) && cont.includes(BOX), JSON.stringify(cont));
+
+// Backspace at the line start touches nothing, inside the marker it does
+const lineStart = indented.indexOf('\n') + 1;
+ck('Backspace at the start of an indented line joins, does not eat',
+   backspaceMarker(indented, lineStart) === null, 'removes');
+const m = lineMark(indented.split('\n')[1]);
+ck('Backspace after the marker removes indent AND checkbox',
+   backspaceMarker(indented, lineStart + m.chars)?.text.split('\n')[1] === 'First',
+   JSON.stringify(backspaceMarker(indented, lineStart + m.chars)?.text.split('\n')[1]));
+
+// Selection across lines
+const r3 = indentRange(T, 2, T.length - 2, 1);
+ck('the selection indents every line it touches',
+   r3 && r3.text.split('\n').every(l => l.startsWith(INDENT)),
+   r3 && JSON.stringify(r3.text.split('\n')));
+
+print(fail === 0 ? '\n  all passed' : '\n  ' + fail + ' failed');
+''' % {'ext': f'file://{EXT}'}
+
+
+def main():
+    if not (EXT / 'format.js').is_file():
+        sys.exit(f'{EXT} is missing')
+    with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as fh:
+        fh.write(JS)
+        path = fh.name
+    try:
+        done = subprocess.run(['gjs', '-m', path], capture_output=True, text=True, timeout=30)
+        print(done.stdout, end='')
+        if done.stderr.strip():
+            print(done.stderr.strip(), file=sys.stderr)
+        return 0 if 'all passed' in done.stdout else 1
+    finally:
+        pathlib.Path(path).unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

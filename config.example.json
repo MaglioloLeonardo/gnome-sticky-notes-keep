@@ -1,0 +1,23 @@
+{
+  "google": {
+    "email": "first.last@example.com",
+    "oauth_token": "oauth2_4/PASTE_COOKIE_HERE",
+    "master_token": ""
+  },
+  "keep": {
+    "label": "Desktop"
+  },
+  "backup": {
+    "folder": "~/.local/share/sticky-notes-backup"
+  },
+  "obsidian": {
+    "folder": "~/ObsidianVaults/notes"
+  },
+  "reviewer": {
+    "engine": "claude",
+    "text_language": "English",
+    "native_language": "Italian",
+    "explanation_language": "English",
+    "anthropic_api_key": ""
+  }
+}

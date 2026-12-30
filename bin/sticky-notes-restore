@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Restores the notes from a snapshot. Without arguments it lists them.
+# With a file name (or "latest") it restores that one without a logout: it
+# disables the extension (which flushes pending writes), replaces the store and
+# enables the extension again (which rereads it from disk).
+set -euo pipefail
+UUID="sticky-notes@johanan.in"
+STORE="$HOME/.local/share/sticky-notes/notes.json"
+DEST="${STICKY_BACKUP_DIR:-$("$(dirname "$0")/sticky-notes-configure" --get backup.folder '~/.local/share/sticky-notes-backup')}"
+
+mapfile -t snaps < <(ls -1 "$DEST"/notes-*.json 2>/dev/null || true)
+[ ${#snaps[@]} -gt 0 ] || { echo "no snapshots in $DEST"; exit 1; }
+
+if [ $# -eq 0 ]; then
+  echo "Snapshots available in $DEST:"
+  for s in "${snaps[@]}"; do
+    n=$(python3 -c "import json;print(len(json.load(open('$s')).get('notes',[])))" 2>/dev/null || echo '?')
+    printf '  %s  %5s bytes  %s notes\n' "$(basename "$s")" "$(stat -c%s "$s")" "$n"
+  done
+  echo
+  echo "Usage: $0 latest"
+  echo "       $0 $(basename "${snaps[-1]}")"
+  exit 0
+fi
+
+if [ "$1" = "latest" ]; then
+  pick="${snaps[-1]}"
+else
+  pick="$DEST/$(basename "$1")"
+fi
+[ -f "$pick" ] || { echo "no such snapshot: $pick"; exit 1; }
+python3 -c "import json;json.load(open('$pick'))" || { echo "unreadable snapshot, aborting"; exit 1; }
+
+echo "Restoring from $(basename "$pick")"
+cp "$STORE" "$STORE.before-restore" 2>/dev/null && echo "  current state saved as notes.json.before-restore"
+gnome-extensions disable "$UUID" 2>/dev/null && echo "  extension disabled (pending writes flushed)"
+sleep 1
+cp "$pick" "$STORE"
+echo "  store replaced"
+gnome-extensions enable "$UUID" 2>/dev/null && echo "  extension enabled: the notes are back"

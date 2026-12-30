@@ -1,0 +1,7 @@
+[Unit]
+Description=Versioned snapshot of the sticky notes
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sticky-notes-backup

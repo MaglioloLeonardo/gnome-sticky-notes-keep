@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Versioned snapshot of notes.json. Writes only when the content has changed.
+# Retention: the 48 most recent snapshots, plus one per day for 60 days.
+set -euo pipefail
+umask 077   # snapshots contain the text of the notes
+STORE="$HOME/.local/share/sticky-notes/notes.json"
+DEST="${STICKY_BACKUP_DIR:-$("$(dirname "$0")/sticky-notes-configure" --get backup.folder '~/.local/share/sticky-notes-backup')}"
+KEEP_RECENT=48
+KEEP_DAILY=60
+
+[ -f "$STORE" ] || { echo "no store to save"; exit 0; }
+python3 -c "import json,sys;json.load(open('$STORE'))" 2>/dev/null \
+  || { echo "unreadable store: snapshot skipped so a corrupt file does not spread"; exit 1; }
+
+mkdir -p "$DEST"
+new=$(sha256sum "$STORE" | cut -d' ' -f1)
+last=$(ls -1 "$DEST"/notes-*.json 2>/dev/null | tail -1 || true)
+if [ -n "$last" ] && [ "$(sha256sum "$last" | cut -d' ' -f1)" = "$new" ]; then
+  echo "no changes since the last snapshot ($(basename "$last"))"
+  exit 0
+fi
+
+snap="$DEST/notes-$(date '+%Y%m%d-%H%M%S').json"
+cp "$STORE" "$snap"
+echo "snapshot: $(basename "$snap") ($(stat -c%s "$snap") bytes)"
+
+# Keeps the last KEEP_RECENT, plus the oldest of each day within KEEP_DAILY
+# days. Everything else is removed.
+python3 - "$DEST" "$KEEP_RECENT" "$KEEP_DAILY" <<'PY'
+import sys, pathlib, collections, datetime
+dest, keep_recent, keep_daily = pathlib.Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+snaps = sorted(dest.glob('notes-*.json'))
+keep = set(snaps[-keep_recent:])
+cutoff = datetime.date.today() - datetime.timedelta(days=keep_daily)
+per_day = collections.OrderedDict()
+for s in snaps:
+    day = s.name[6:14]
+    per_day.setdefault(day, s)
+for day, s in per_day.items():
+    try:
+        d = datetime.datetime.strptime(day, '%Y%m%d').date()
+    except ValueError:
+        keep.add(s); continue
+    if d >= cutoff:
+        keep.add(s)
+removed = 0
+for s in snaps:
+    if s not in keep:
+        s.unlink(); removed += 1
+print(f"retention: {len(keep)} snapshots kept, {removed} removed")
+PY

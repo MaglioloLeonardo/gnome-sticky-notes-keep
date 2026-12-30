@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""Writing reviewer with a memory: corrects the selected text and logs the
+mistakes, so it can tell you later which ones you repeat.
+
+  writing-reviewer correct            correct the selection (or --text "...")
+  writing-reviewer stats [--days N]   local counts, no LLM, no cost
+  writing-reviewer report [--days N]  analysis of recurring patterns, via LLM
+  writing-reviewer engine             show and test the configured engine
+
+Mistakes are classified with a FIXED taxonomy: that is what makes analysis over
+time possible. If every correction made up its own labels, adding them up would
+mean nothing.
+"""
+
+import argparse
+import collections
+import datetime
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+BASE = pathlib.Path.home() / '.local/share/writing-reviewer'
+LOG = BASE / 'log.jsonl'
+# Settings imported with sticky-notes-configure, "reviewer" section.
+CONFIG = pathlib.Path.home() / '.config/sticky-notes-kit/config.json'
+CLAUDE_FALLBACK = sorted((pathlib.Path.home() / '.config/Claude/claude-code').glob('*/claude'))[-1:]
+
+# Typical mistakes of an Italian speaker writing in English. Fixed on purpose.
+TYPES = [
+    'article',                # missing or extra the/a
+    'preposition',            # depends from, interested of, on the morning
+    'verb_tense',             # I live here since 2020 -> I have lived
+    'subject_verb_agreement',
+    'false_friend',           # actually, eventually, realize, assist
+    'gerund_infinitive',      # look forward to meet -> to meeting
+    'uncountable_plural',     # informations, advices, researches
+    'word_order',
+    'collocation',            # make a photo -> take a photo; say me -> tell me
+    'relative_pronoun',       # the man which -> who
+    'conditional',            # if I would have -> if I had
+    'punctuation',
+    'other',
+]
+# Never shown or analyzed: noise, not learning.
+DISCARDED = {'typo'}
+
+GREEN, YELLOW, RED, DIM, OFF = '\033[32m', '\033[33m', '\033[31m', '\033[2m', '\033[0m'
+
+
+def config():
+    base = {'engine': 'claude', 'model': None,
+            'text_language': 'English',         # the language you write in
+            'native_language': 'Italian',       # your mother tongue
+            'explanation_language': 'English',  # the language of the advice
+            'reports_folder': str(BASE / 'reports')}
+    try:
+        base.update(json.loads(CONFIG.read_text()).get('reviewer', {}))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        print(f'{YELLOW}unreadable {CONFIG}, using the defaults{OFF}', file=sys.stderr)
+    base['reports_folder'] = os.path.expanduser(base['reports_folder'])
+    return base
+
+
+# --------------------------------------------------------------------------- #
+# engines
+
+def claude_bin():
+    for candidate in ('claude', *map(str, CLAUDE_FALLBACK)):
+        try:
+            subprocess.run([candidate, '--version'], capture_output=True, timeout=20, check=True)
+            return candidate
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def ask_claude(prompt, timeout):
+    exe = claude_bin()
+    if exe is None:
+        raise RuntimeError('claude CLI not found')
+    # --strict-mcp-config: otherwise every call loads the session's MCP servers,
+    # dead weight for a single correction.
+    done = subprocess.run([exe, '-p', '--strict-mcp-config'], input=prompt,
+                          capture_output=True, text=True, timeout=timeout)
+    out = (done.stdout or '').strip()
+    if 'Not logged in' in out or 'Not logged in' in (done.stderr or ''):
+        raise RuntimeError('claude CLI not logged in: run `claude` in a terminal, then /login')
+    if done.returncode != 0 and not out:
+        raise RuntimeError((done.stderr or 'claude failed').strip()[:300])
+    return out
+
+
+def ask_api(prompt, timeout, model):
+    key = os.environ.get('ANTHROPIC_API_KEY') or config().get('anthropic_api_key')
+    if not key:
+        raise RuntimeError('no API key: set reviewer.anthropic_api_key in the JSON or ANTHROPIC_API_KEY')
+    payload = json.dumps({
+        'model': model or 'claude-sonnet-5',
+        'max_tokens': 4096,
+        'messages': [{'role': 'user', 'content': prompt}],
+    }).encode()
+    req = urllib.request.Request(
+        'https://api.anthropic.com/v1/messages', data=payload,
+        headers={'content-type': 'application/json', 'x-api-key': key,
+                 'anthropic-version': '2023-06-01'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f'the API answered {exc.code}: {exc.read()[:200]!r}') from exc
+    return ''.join(b.get('text', '') for b in body.get('content', []))
+
+
+def ask_ollama(prompt, timeout, model):
+    payload = json.dumps({'model': model or 'qwen2.5:7b', 'prompt': prompt,
+                          'stream': False}).encode()
+    req = urllib.request.Request('http://127.0.0.1:11434/api/generate', data=payload,
+                                 headers={'content-type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read()).get('response', '')
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f'ollama unreachable at 127.0.0.1:11434 ({exc})') from exc
+
+
+def ask(prompt, timeout=180):
+    cfg = config()
+    engine = cfg['engine']
+    if engine == 'claude':
+        return ask_claude(prompt, timeout)
+    if engine == 'api':
+        return ask_api(prompt, timeout, cfg.get('model'))
+    if engine == 'ollama':
+        return ask_ollama(prompt, timeout, cfg.get('model'))
+    raise RuntimeError(f'unknown engine: {engine!r} (use claude, api or ollama)')
+
+
+def extract_json(text):
+    """LLMs sometimes wrap the JSON: take the first balanced object."""
+    start = text.find('{')
+    while start != -1:
+        depth, in_string, escaped = 0, False, False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escaped:
+                escaped = False
+                continue
+            if ch == '\\' and in_string:
+                escaped = True
+            elif ch == '"':
+                in_string = not in_string
+            elif not in_string:
+                if ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            return json.loads(text[start:i + 1])
+                        except json.JSONDecodeError:
+                            break
+        start = text.find('{', start + 1)
+    raise RuntimeError('the answer is not valid JSON')
+
+
+# --------------------------------------------------------------------------- #
+# input text
+
+def selection():
+    for args in (['wl-paste', '--primary', '--no-newline'],
+                 ['wl-paste', '--no-newline']):
+        try:
+            done = subprocess.run(args, capture_output=True, text=True, timeout=10)
+            if done.returncode == 0 and done.stdout.strip():
+                return done.stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return ''
+
+
+def to_clipboard(text):
+    try:
+        subprocess.run(['wl-copy'], input=text, text=True, timeout=10, check=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# log
+
+def write_log(entry):
+    BASE.mkdir(parents=True, exist_ok=True)
+    # The log holds the text you had reviewed: readable by you only.
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, 'a') as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + '\n')
+
+
+def read_log(days=None):
+    if not LOG.is_file():
+        return []
+    limit = None
+    if days:
+        limit = (datetime.datetime.now() - datetime.timedelta(days=days)).isoformat()
+    entries = []
+    for line in LOG.read_text().splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if limit and entry.get('ts', '') < limit:
+            continue
+        entries.append(entry)
+    return entries
+
+
+# --------------------------------------------------------------------------- #
+# commands
+
+def correct_text(text):
+    """Corrects, drops the noise and logs. Raises RuntimeError if the engine does
+    not answer. Used by both the command and the GUI."""
+    cfg = config()
+    language, native, explain = (cfg['text_language'], cfg['native_language'],
+                                 cfg['explanation_language'])
+
+    prompt = f"""This text was written in {language} by a native speaker of {native}.
+Correct it and explain the mistakes in {explain}.
+
+REPORT ONLY unmistakable errors: the ones any competent editor would fix
+without hesitating.
+
+NEVER report:
+- typos and slips (swapped letters, double spaces, a forgotten capital):
+  classify them as type "typo", they will be discarded
+- style preferences, debatable choices, better synonyms
+- the Oxford comma, British versus American differences
+- sentences that are correct but that you would write differently
+
+For each real mistake use one of these types and no other:
+{', '.join(TYPES)}
+
+Ranges must NOT overlap: each piece of text belongs to a single mistake. If a
+longer fragment contains a more specific mistake, report only the specific one.
+Do not report the same correction twice under different types.
+
+Set "certain": false if you have the slightest doubt that it is a mistake.
+The "explanation" goes in {explain}: one sentence on the rule that was broken
+and, where useful, the interference from {native} that probably caused it.
+
+Answer ONLY with this JSON, with no text around it:
+{{"corrected": "<corrected text>", "errors": [{{"type": "<one of the types>", "from": "<original fragment>", "to": "<corrected fragment>", "certain": true, "explanation": "<rule, in {explain}>"}}]}}
+
+<<<TEXT
+{text}
+TEXT>>>"""
+
+    data = extract_json(ask(prompt))
+    corrected = data.get('corrected', '')
+    raw = [e for e in data.get('errors', []) if isinstance(e, dict)]
+    for e in raw:
+        if e.get('type') not in TYPES and e.get('type') not in DISCARDED:
+            e['type'] = 'other'
+
+    # No typos, nothing uncertain, no EXACT duplicates. Nested ranges are kept:
+    # "I am working here since two years" really holds both a tense and a
+    # preposition mistake, and keeping only the shorter one would lose the first.
+    seen, errors = set(), []
+    for e in raw:
+        if e['type'] in DISCARDED or e.get('certain') is False:
+            continue
+        key = ((e.get('from') or '').strip(), (e.get('to') or '').strip())
+        if key not in seen:
+            seen.add(key)
+            errors.append(e)
+    discarded = len(raw) - len(errors)
+
+    write_log({
+        'ts': datetime.datetime.now().isoformat(timespec='seconds'),
+        'words': len(text.split()),
+        'original': text,
+        'corrected': corrected,
+        'errors': errors,
+        'discarded': discarded,
+    })
+    return {'corrected': corrected, 'errors': errors, 'discarded': discarded}
+
+
+def cmd_correct(args):
+    text = args.text if args.text else selection()
+    if not text.strip():
+        print('Nothing to correct: select some text, or use --text "..."', file=sys.stderr)
+        return 1
+    try:
+        result = correct_text(text)
+    except RuntimeError as exc:
+        print(f'{RED}✗{OFF} {exc}', file=sys.stderr)
+        return 1
+    corrected, errors = result['corrected'], result['errors']
+
+    tail = f"  ({result['discarded']} typos or doubtful cases discarded)" if result['discarded'] else ''
+    if not errors:
+        print(f'{GREEN}✓{OFF} no clear mistakes{tail}')
+    else:
+        print(f'{YELLOW}{len(errors)} corrections{OFF}{tail}')
+        for e in errors:
+            print(f"  {e['type']:<22} {e.get('from', '')!r} → {e.get('to', '')!r}")
+            if e.get('explanation'):
+                print(f"  {DIM}{'':<22} {e['explanation']}{OFF}")
+
+    if corrected and not args.no_copy:
+        print(f'\n{GREEN}✓{OFF} corrected text in the clipboard'
+              if to_clipboard(corrected) else f'\n{YELLOW}…{OFF} could not copy to the clipboard')
+    if corrected and args.show:
+        print(f'\n{corrected}')
+    return 0
+
+
+def count_types(entries):
+    return collections.Counter(e['type'] for v in entries for e in v.get('errors', []))
+
+
+def cmd_stats(args):
+    entries = read_log(args.days)
+    if not entries:
+        print('Empty log: no corrections yet.')
+        return 0
+
+    counts = count_types(entries)
+    words = sum(v.get('words', 0) for v in entries)
+    errors = sum(counts.values())
+    print(f'Period:       last {args.days} days' if args.days else 'Period:       everything')
+    print(f'Corrections:  {len(entries)} texts, {words} words')
+    print(f'Mistakes:     {errors}'
+          + (f'  ({errors / words * 100:.1f} per 100 words)' if words else ''))
+    if not counts:
+        return 0
+    print()
+    width = max(len(t) for t in counts)
+    top = counts.most_common(1)[0][1]
+    for kind, n in counts.most_common():
+        bar = '█' * max(1, round(n / top * 28))
+        print(f'  {kind:<{width}}  {n:>3}  {bar}')
+
+    if len(entries) >= 6:
+        half = len(entries) // 2
+        a, b = count_types(entries[:half]), count_types(entries[half:])
+        print('\nTrend (second half of the period against the first):')
+        for kind in sorted(set(a) | set(b), key=lambda t: b[t] - a[t]):
+            delta = b[kind] - a[kind]
+            if delta == 0:
+                continue
+            sign = f'{RED}+{delta}{OFF}' if delta > 0 else f'{GREEN}{delta}{OFF}'
+            print(f'  {kind:<{width}}  {sign}')
+    return 0
+
+
+def cmd_report(args):
+    entries = read_log(args.days)
+    if len(entries) < 3:
+        print(f'At least 3 corrections are needed in the log, there are {len(entries)}.')
+        print('Use `writing-reviewer correct` a few times and try again.')
+        return 1
+
+    counts = count_types(entries)
+    examples = collections.defaultdict(list)
+    for v in entries:
+        for e in v.get('errors', []):
+            if len(examples[e['type']]) < 6:
+                examples[e['type']].append(
+                    {'from': e.get('from'), 'to': e.get('to'), 'explanation': e.get('explanation')})
+
+    cfg = config()
+    language, native, explain = (cfg['text_language'], cfg['native_language'],
+                                 cfg['explanation_language'])
+    summary = {'period_days': args.days, 'texts_corrected': len(entries),
+               'words': sum(v.get('words', 0) for v in entries),
+               'counts': dict(counts.most_common()), 'examples': dict(examples)}
+
+    prompt = f"""These are the real mistakes a native speaker of {native} made while
+writing in {language}, collected from a log of corrections. Typos are already
+excluded: only real mistakes are here.
+
+{json.dumps(summary, ensure_ascii=False, indent=2)}
+
+Write a Markdown report in {explain} that helps them stop repeating these.
+
+## Patterns that repeat
+For the 3-5 most frequent types: what goes wrong and, above all, WHICH
+INTERFERENCE FROM {native.upper()} causes it (why the {native} construction
+naturally leads to that mistake in {language}), then the practical rule to avoid
+it. Quote their real examples.
+
+## What is not a problem
+Types with one or two isolated cases: say so, to save them time.
+
+## To practice this week
+Two or three concrete actions that can be checked, not generic advice.
+
+Be direct and specific. No opening compliments, no closing summary. Do not
+invent mistakes that are not in the data."""
+
+    try:
+        text = ask(prompt, timeout=300)
+    except RuntimeError as exc:
+        print(f'{RED}✗{OFF} {exc}', file=sys.stderr)
+        return 1
+
+    folder = pathlib.Path(cfg['reports_folder'])
+    folder.mkdir(parents=True, exist_ok=True)
+    today = datetime.date.today()
+    path = folder / f'report-{today:%Y-%m-%d}.md'
+    header = (f'# Writing report — {today:%Y-%m-%d}\n\n'
+              f'{len(entries)} texts corrected'
+              + (f' in the last {args.days} days' if args.days else '')
+              + f', {sum(counts.values())} mistakes.\n\n')
+    path.write_text(header + text.strip() + '\n')
+    print(f'{GREEN}✓{OFF} {path}')
+    print()
+    print(text.strip())
+    return 0
+
+
+def cmd_engine(args):
+    cfg = config()
+    print(f"Engine:         {cfg['engine']}" + (f" ({cfg['model']})" if cfg.get('model') else ''))
+    print(f"You write in:   {cfg['text_language']}")
+    print(f"Advice in:      {cfg['explanation_language']}")
+    print(f'Mistake types:  {len(TYPES)} (typos and doubtful cases excluded)')
+    print(f'Log:            {LOG}  ({len(read_log())} entries)')
+    print(f"Reports:        {cfg['reports_folder']}")
+    # Ask the watcher instead of looking for a well-known bus name: libayatana
+    # registers the icon as a path under its own connection.
+    try:
+        out = subprocess.run(
+            ['gdbus', 'call', '--session', '--dest', 'org.kde.StatusNotifierWatcher',
+             '--object-path', '/StatusNotifierWatcher', '--method',
+             'org.freedesktop.DBus.Properties.Get', 'org.kde.StatusNotifierWatcher',
+             'RegisteredStatusNotifierItems'],
+            capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ''
+    active = subprocess.run(['systemctl', '--user', 'is-active', '--quiet',
+                             'writing-reviewer-indicator.service']).returncode == 0
+    if 'writing_reviewer' in out or 'writing-reviewer' in out:
+        print(f'{GREEN}✓{OFF} panel icon registered')
+    elif active:
+        print(f'{YELLOW}…{OFF} icon service active but not registered')
+    else:
+        print(f'{YELLOW}…{OFF} panel icon off '
+              '(systemctl --user start writing-reviewer-indicator.service)')
+
+    print()
+    try:
+        answer = ask('Answer only with: ok', timeout=60)
+        print(f'{GREEN}✓{OFF} the engine answers: {answer.strip()[:60]!r}')
+        return 0
+    except RuntimeError as exc:
+        print(f'{RED}✗{OFF} {exc}')
+        return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    p = sub.add_parser('correct', help='correct the selection')
+    p.add_argument('--text', help='text to correct instead of the selection')
+    p.add_argument('--show', action='store_true', help='print the corrected text too')
+    p.add_argument('--no-copy', action='store_true', help='leave the clipboard alone')
+    p.set_defaults(func=cmd_correct)
+
+    p = sub.add_parser('stats', help='local counts, no LLM')
+    p.add_argument('--days', type=int, default=30)
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser('report', help='analysis of recurring patterns')
+    p.add_argument('--days', type=int, default=30)
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser('engine', help='show and test the engine')
+    p.set_defaults(func=cmd_engine)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

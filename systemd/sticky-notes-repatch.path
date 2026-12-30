@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch the extension to notice updates
+
+[Path]
+PathChanged=%h/.local/share/gnome-shell/extensions/sticky-notes@johanan.in/metadata.json
+Unit=sticky-notes-repatch.service
+
+[Install]
+WantedBy=paths.target

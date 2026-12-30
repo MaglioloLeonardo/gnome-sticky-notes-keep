@@ -1,0 +1,11 @@
+# Personal data never belongs here. Only config.example.json is tracked.
+*.json
+!config.example.json
+*.jsonl
+auth-expired.txt
+conflicts/
+.env*
+
+venv/
+__pycache__/
+*.orig
