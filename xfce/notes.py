@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from PyQt5 import QtCore as C
@@ -24,6 +25,7 @@ ICON = ROOT / "note.svg"
 sys.path.insert(0, str(ROOT))
 from drag import Drags
 from sheet import COLORS, Note
+from trash import LIMIT, TrashWindow
 
 START = Path.home() / ".config/autostart/it.stickynotes.Keep.desktop"
 
@@ -86,10 +88,13 @@ class Manager:
         self.raise_timer = timer(1200, self.check_raise)
         self.watchdog = timer(120000, self.stop_worker, True)
         self.backup_proc = None
+        self.trash_window = None
+        self.tray_bin = None
         self.tray = None
         if W.QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = W.QSystemTrayIcon(G.QIcon(str(ICON)), app)
             self.tray_menu = W.QMenu()
+            self.build_tray()
             self.tray_menu.aboutToShow.connect(self.build_tray)
             self.tray.setContextMenu(self.tray_menu)
             self.tray.activated.connect(self.tray_click)
@@ -123,18 +128,19 @@ class Manager:
     def build_tray(self):
         self.tray_menu.clear()
         self.tray_menu.addAction("Nuova nota", self.new)
+        self.tray_bin = self.tray_menu.addAction(self.trash_text(), self.show_trash)
         self.tray_menu.addAction("Mostra o nascondi note", self.toggle_visible)
-        self.add_actions(self.tray_menu)
+        self.add_actions(self.tray_menu, tray=True)
 
-    def add_actions(self, menu):
+    def add_actions(self, menu, tray=False):
+        if not tray:
+            menu.addAction(self.trash_text(), self.show_trash)
         menu.addAction("Mostra tutte", self.reveal)
         if not self.local_only:
             menu.addAction("Google Keep · " + self.state, self.action)
             if CRED.is_file():
                 menu.addAction("Rinnova accesso…", self.connect_keep)
         menu.addAction("Backup adesso", self.backup)
-        if self.data["trash"]:
-            menu.addAction("Ripristina ultima nota eliminata", self.restore)
         menu.addAction("Guida e avvio automatico", self.help)
         menu.addAction("Esci e salva", W.QApplication.quit)
 
@@ -153,11 +159,15 @@ class Manager:
             ("Avvio automatico attivo." if active else "Avvio automatico disattivato.")
             + "\n\nIn XFCE puoi gestirlo in Sessione e avvio → Avvio automatico.\n\n"
             "Le note sono salvate sul computer. Il backup viene eseguito ogni 15 minuti.\n"
-            "Ctrl+N crea una nota. Il tasto destro apre colori, comandi e Google Keep.\n\n"
+            "Ctrl+N crea una nota. Ctrl+Maiusc+T apre il cestino. Il tasto destro apre colori, comandi e Google Keep.\n\n"
             "Keep sincronizza solo le note nate qui. Le cancellazioni si propagano in entrambe le direzioni."
         )
 
     def check_raise(self):
+        request = DATA / "show-trash"
+        if request.exists():
+            request.unlink(missing_ok=True)
+            self.show_trash()
         path = DATA / "show-xfce"
         if path.exists():
             path.unlink(missing_ok=True)
@@ -221,10 +231,12 @@ class Manager:
 
     def discard(self, w):
         self.data["notes"].remove(w.n)
-        self.data["trash"] = (self.data["trash"] + [w.n])[-50:]
+        w.n["deleted_at"] = int(time.time())
+        self.data["trash"] = (self.data["trash"] + [w.n])[-LIMIT:]
         self.windows.pop(w.n["id"])
         w.hide()
         w.deleteLater()
+        self.refresh_trash()
 
     def remove(self, w):
         msg = "Spostare la nota nel cestino? Se collegata, sarà cestinata anche in Keep."
@@ -243,12 +255,52 @@ class Manager:
         self.changed(True)
         self.flush()
 
-    def restore(self):
-        if self.data["trash"]:
-            n = self.data["trash"].pop()
+    def trash_text(self):
+        return f"Cestino ({len(self.data['trash'])})"
+
+    def refresh_trash(self):
+        if self.tray_bin is not None:
+            self.tray_bin.setText(self.trash_text())
+        if self.trash_window is not None:
+            self.trash_window.refresh()
+
+    def show_trash(self):
+        if self.trash_window is None:
+            self.trash_window = TrashWindow(self)
+        window = self.trash_window
+        if not window.isVisible():
+            window.search.clear()
+        window.refresh()
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+        window.focus_search()
+
+    def restore_many(self, ids):
+        selected = [n for n in self.data["trash"] if n["id"] in ids]
+        if not selected:
+            return
+        self.data["trash"] = [n for n in self.data["trash"] if n["id"] not in ids]
+        for n in selected:
+            n.pop("deleted_at", None)
             self.data["notes"].append(n)
             self.open_note(n)
-            self.changed(True)
+        self.refresh_trash()
+        self.changed(True)
+        self.flush()
+        if len(selected) == 1:
+            w = self.windows[selected[0]["id"]]
+            w.raise_()
+            w.activateWindow()
+
+    def purge(self, ids):
+        # Only purge IDs confirmed in the dialog. New incoming deletions
+        # while the user is deciding must remain recoverable.
+        previous = self.data["trash"]
+        self.data["trash"] = [n for n in previous if n["id"] not in ids]
+        if not self.flush():
+            self.data["trash"] = previous
+        self.refresh_trash()
 
     def changed(self, content=False):
         if self.closing:
@@ -478,10 +530,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         if "--autostart" not in sys.argv:
-            (DATA / "show-xfce").touch()
+            (DATA / ("show-trash" if "--trash" in sys.argv else "show-xfce")).touch()
         return 0
     try:
         app.manager = Manager(app)
+        if "--trash" in sys.argv:
+            app.manager.show_trash()
     except Exception as exc:
         W.QMessageBox.critical(
             None, "Note Keep", "Impossibile aprire le note. Archivio conservato.\n" + str(exc)

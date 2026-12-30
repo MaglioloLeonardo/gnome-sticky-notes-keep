@@ -129,6 +129,104 @@ def check_drag(manager):
     )
 
 
+def check_trash(manager):
+    """Desktop action, tray, search, restore by ID, and destructive confirmations."""
+    from PyQt5 import QtCore as C, QtWidgets as W
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from notes import DATA, load_store
+
+    manager.tray_menu = W.QMenu()
+    manager.build_tray()
+    assert manager.tray_bin.text() == "Cestino (0)"
+    manager.tray_bin.trigger()
+    box = manager.trash_window
+    assert box.isVisible() and box.rows.count() == 0
+    assert not box.restore.isEnabled() and not box.empty.isEnabled()
+    box.close()
+    # Existing installations can have old deleted notes with no date.
+    manager.data["trash"].append(
+        dict(
+            id=3,
+            text="Prima\nSpesa",
+            color=2,
+            x=22,
+            y=34,
+            w=310,
+            h=182,
+            spans=[dict(start=0, end=5, style=1)],
+        )
+    )
+    manager.new()
+    w = manager.windows[max(manager.windows)]
+    w.editor.setPlainText("Prima\nAltra nota")
+    key = w.n["id"]
+    manager.discard(w)
+    assert manager.tray_bin.text() == "Cestino (2)"
+    (DATA / "show-trash").touch()
+    manager.check_raise()
+    QTest.qWait(20)
+    assert box.current_id() == key and box.rows.count() == 2
+    assert "Altra nota" in box.preview.toPlainText()
+    assert "disponibile" not in box.date.text()
+    box.search.setText("sPesa")
+    assert box.current_id() == 3 and box.rows.count() == 1
+    assert "disponibile" in box.date.text()
+    assert not box.empty.isEnabled() and not box.all.isEnabled()
+    box.restore.click()
+    assert manager.windows[3].n["spans"][0]["style"] == 1
+    assert manager.windows[3].width() == 310
+    assert [n["id"] for n in load_store()["trash"]] == [key]
+    assert not box.restore.isEnabled()
+    box.search.clear()
+    manager.discard(manager.windows[3])
+    manager.refresh_trash()
+    assert box.rows.count() == 2
+    box.rows.setCurrentRow(0)
+    # A single activation must not also restore the next row.
+    QTest.keyClick(box.rows, Qt.Key_Return)
+    assert len(manager.data["trash"]) == 1 and 3 in manager.windows
+    assert "deleted_at" not in manager.windows[3].n
+    manager.discard(manager.windows[3])
+    box.all.click()
+    assert not load_store()["trash"] and key in manager.windows and 3 in manager.windows
+    manager.discard(manager.windows[3])
+    manager.discard(manager.windows[key])
+    manager.flush()
+
+    def choose(confirm, add_during=False):
+        def answer():
+            msg = W.QApplication.activeModalWidget()
+            if add_during:
+                manager.data["trash"].append(dict(id=4, text="New deletion"))
+            button = next(
+                b
+                for b in msg.buttons()
+                if msg.buttonRole(b)
+                == (W.QMessageBox.DestructiveRole if confirm else W.QMessageBox.RejectRole)
+            )
+            button.click()
+
+        C.QTimer.singleShot(15, answer)
+
+    choose(False)
+    box.empty.click()
+    assert len(load_store()["trash"]) == 2
+    choose(True)
+    box.delete_one.click()
+    assert len(load_store()["trash"]) == 1
+    choose(True, True)
+    box.empty.click()
+    assert [n["id"] for n in load_store()["trash"]] == [4]
+    assert box.current_id() == 4 and manager.tray_bin.text() == "Cestino (1)"
+    choose(True)
+    box.empty.click()
+    assert not load_store()["trash"] and box.rows.count() == 0
+    assert not box.delete_one.isEnabled()
+    box.close()
+    print("Trash menu, preview, search, restore, confirmation and concurrent deletion passed.")
+
+
 def main(home):
     os.environ.update(
         HOME=str(home),
@@ -258,6 +356,7 @@ def main(home):
     assert store.stat().st_mode & 0o777 == 0o600
     assert notes.load_store()["notes"][0]["spans"] == w.n["spans"]
     check_drag(manager)
+    check_trash(manager)
     manager.quit()
     assert list((share / "sticky-notes-backup").glob("notes-*.json"))
     print(

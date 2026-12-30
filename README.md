@@ -49,7 +49,12 @@ only while the application is open. Backups run on launch and every 15 minutes.
 - Click the text to format it. Press Escape to hide the ribbon.
 - Right-click for all 16 colors, new notes, duplication, locking, pinning,
   deletion, restore, Keep and backups. Ctrl+N creates a note while focused.
-- Use the panel icon, where available, to show or hide notes.
+- Click the panel icon to show or hide notes. Right-click it and select
+  **Cestino** to browse the 50 most recently deleted notes, search inside
+  them, preview, restore or empty the local bin. Right-clicking a note or
+  pressing **Ctrl+Shift+T** while editing opens the same window. Removing
+  items from this bin leaves the Google Keep trash and backups alone.
+  The desktop application menu also offers a trash action where supported.
 
 XFCE uses desktop windows. Window stacking, workspaces, text rendering and
 the system tray depend on your window manager. GNOME Shell preferences,

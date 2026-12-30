@@ -34,6 +34,14 @@ Terminal=false
 StartupNotify=false
 Categories=Office;
 """
+    if not auto:
+        data += f"""Actions=Trash;
+
+[Desktop Action Trash]
+Name=Cestino delle note
+Icon=user-trash
+Exec=/usr/bin/python3 -I "{APP}/notes.py" --trash
+"""
     with NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
         f.write(data)
     os.replace(f.name, path)
@@ -60,6 +68,7 @@ def install():
         and (APP / "notes.py").is_file()
         and (APP / "sheet.py").is_file()
         and (APP / "drag.py").is_file()
+        and (APP / "trash.py").is_file()
     ):
         return
     if APP.is_symlink() or APP.exists() and not (APP / "revision").exists() and list(APP.iterdir()):
@@ -82,6 +91,7 @@ def install():
             "notes.py",
             "sheet.py",
             "drag.py",
+            "trash.py",
             "bridge.py",
             "note.svg",
             "LEGGIMI.md",
@@ -117,6 +127,7 @@ def main():
     parser.add_argument(
         "--without-keep", action="store_true", help="start locally, skip Google setup"
     )
+    parser.add_argument("--trash", action="store_true", help="open the deleted notes")
     opts = parser.parse_args()
     from PyQt5 import QtCore, QtSvg, QtWidgets  # noqa: F401
 
@@ -127,8 +138,10 @@ def main():
     args = ["/usr/bin/python3", "-I", str(APP / "notes.py")]
     if opts.without_keep:
         args.append("--without-keep")
-    elif first_launch:
+    elif first_launch and not opts.trash:
         args.append("--connect-keep")
+    if opts.trash:
+        args.append("--trash")
     os.execv(args[0], args)
 
 

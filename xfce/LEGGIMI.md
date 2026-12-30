@@ -13,11 +13,19 @@ Dal repository esegui `bash install.sh --xfce`. Se hai già l’avviatore **Note
 - Dopo il ridimensionamento manuale la nota conserva l’altezza scelta. Per ripristinare l’adattamento al contenuto scegli **Ripristina altezza automatica** con il tasto destro.
 - Fai clic nel testo per mostrare la barra di formattazione. Premi **Esc** per nasconderla. Le frecce fanno scorrere i pulsanti quando la nota è stretta.
 - Premi **Ctrl+N** per creare una nota. Usa **Tab** e **Maiusc+Tab** per il rientro degli elenchi.
-- Con il **tasto destro** scegli il colore, duplichi, blocchi o elimini una nota, gestisci Keep e recuperi l’ultima nota eliminata.
+- Con il **tasto destro** scegli il colore, duplichi, blocchi o elimini una nota, gestisci Keep e apri il cestino.
 - L’icona del pannello mostra o nasconde le note se l’area di notifica è disponibile.
 - Il pulsante di invio esporta il testo in Markdown. Usa la cartella Obsidian configurata nel progetto o, in mancanza di una scelta, `~/ObsidianVaults/notes`.
 
 Le note si salvano automaticamente. I backup partono all’avvio e ogni 15 minuti mentre l’app è aperta. Scorciatoie globali, preferenze di GNOME Shell e posizioni per configurazione dei monitor rimangono specifiche di GNOME. Per evitare modifiche simultanee allo stesso archivio, usa una sola edizione alla volta.
+
+## Cestino
+
+Fai clic destro sull’icona di Note Keep nel pannello e scegli **Cestino**. Il numero accanto al nome indica quante note contiene. Puoi anche fare clic destro su una nota o premere **Ctrl+Maiusc+T** mentre scrivi.
+
+Le ultime 50 note eliminate sono ordinate dalla più recente. Cerca nel testo, leggi l’anteprima e fai doppio clic per recuperare una nota. **Ripristina tutte** recupera l’intero elenco. La data è disponibile per le eliminazioni effettuate dalla versione 1.1.0 in poi.
+
+**Elimina** e **Svuota cestino** richiedono conferma. Agiscono sul cestino locale. I backup e il cestino di Google Keep restano invariati. Se la sincronizzazione è attiva, il programma sincronizzerà anche le note ripristinate.
 
 ## Google Keep facoltativo
 

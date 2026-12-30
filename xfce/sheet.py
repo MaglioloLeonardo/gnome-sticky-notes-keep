@@ -430,6 +430,7 @@ class Note(W.QWidget):
         self.clamp()
         for key, fn in [
             ("Ctrl+N", manager.new),
+            ("Ctrl+Shift+T", manager.show_trash),
             ("Ctrl+S", manager.flush),
             ("Ctrl+M", self.showMinimized),
         ]:
