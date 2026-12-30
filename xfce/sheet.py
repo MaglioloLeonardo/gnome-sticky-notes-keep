@@ -105,6 +105,42 @@ def tool(icon, title, fn, fallback):
     return b
 
 
+def set_base_font(editor, note):
+    font = G.QFont("Sans")
+    font.setPointSize(base_size(note))
+    editor.document().setDefaultFont(font)
+    editor.setTabStopDistance(G.QFontMetricsF(font).horizontalAdvance("    "))
+
+
+def render_note(editor, n):
+    """Render the same text and formatting in the editor and read-only previews."""
+    editor.setUndoRedoEnabled(False)
+    editor.setCurrentCharFormat(G.QTextCharFormat())
+    editor.setPlainText(n.get("text", ""))
+    set_base_font(editor, n)
+    offsets = [0]
+    for ch in editor.toPlainText():
+        offsets.append(offsets[-1] + (2 if ord(ch) > 65535 else 1))
+    for field in ("spans", "sizes"):
+        for run in n.get(field, []):
+            a, b = run["start"], run["end"]
+            if not 0 <= a < b < len(offsets):
+                continue
+            f = G.QTextCharFormat()
+            if field == "spans":
+                for bit, *_ in STYLES:
+                    if run["style"] & bit:
+                        apply_bit(f, bit, True)
+            else:
+                f.setFontPointSize(max(6, min(72, run["size"])))
+            c = G.QTextCursor(editor.document())
+            c.setPosition(offsets[a])
+            c.setPosition(offsets[b], c.KeepAnchor)
+            c.mergeCharFormat(f)
+    editor.setUndoRedoEnabled(True)
+    editor.setTextCursor(G.QTextCursor(editor.document()))
+
+
 class Editor(W.QTextEdit):
     def __init__(self, sheet):
         super().__init__(sheet)
@@ -123,40 +159,12 @@ class Editor(W.QTextEdit):
         self.textChanged.connect(self.save)
 
     def set_base(self):
-        font = G.QFont("Sans")
-        font.setPointSize(base_size(self.sheet.n))
-        self.document().setDefaultFont(font)
-        self.setTabStopDistance(G.QFontMetricsF(font).horizontalAdvance("    "))
+        set_base_font(self, self.sheet.n)
 
     def load(self):
-        n = self.sheet.n
         with C.QSignalBlocker(self):
-            self.setReadOnly(n.get("locked", False))
-            self.setUndoRedoEnabled(False)
-            self.setCurrentCharFormat(G.QTextCharFormat())
-            self.setPlainText(n.get("text", ""))
-            self.set_base()
-            offsets = [0]
-            for ch in self.toPlainText():
-                offsets.append(offsets[-1] + (2 if ord(ch) > 65535 else 1))
-            for field in ("spans", "sizes"):
-                for run in n.get(field, []):
-                    a, b = run["start"], run["end"]
-                    if not 0 <= a < b < len(offsets):
-                        continue
-                    f = G.QTextCharFormat()
-                    if field == "spans":
-                        for bit, *_ in STYLES:
-                            if run["style"] & bit:
-                                apply_bit(f, bit, True)
-                    else:
-                        f.setFontPointSize(max(6, min(72, run["size"])))
-                    c = G.QTextCursor(self.document())
-                    c.setPosition(offsets[a])
-                    c.setPosition(offsets[b], c.KeepAnchor)
-                    c.mergeCharFormat(f)
-            self.setUndoRedoEnabled(True)
-            self.setTextCursor(G.QTextCursor(self.document()))
+            self.setReadOnly(self.sheet.n.get("locked", False))
+            render_note(self, self.sheet.n)
 
     def save(self):
         spans, sizes = [], []
@@ -432,6 +440,7 @@ class Note(W.QWidget):
             ("Ctrl+N", manager.new),
             ("Ctrl+Shift+T", manager.show_trash),
             ("Ctrl+S", manager.flush),
+            ("Ctrl+Shift+H", self.history),
             ("Ctrl+M", self.showMinimized),
         ]:
             W.QShortcut(G.QKeySequence(key), self, activated=fn)
@@ -487,6 +496,9 @@ class Note(W.QWidget):
         self.arrange()
         if on:
             C.QTimer.singleShot(0, self.editor.ensureCursorVisible)
+
+    def history(self):
+        self.m.show_versions(self.n["id"])
 
     def auto_height(self):
         self.n.pop("manual_height", None)
@@ -667,6 +679,7 @@ class Note(W.QWidget):
         menu.addAction("Larger text", lambda: self.scale(1))
         if self.n.get("manual_height"):
             menu.addAction("Restore automatic height", self.auto_height)
+        menu.addAction("Version history…", self.history)
         menu.addAction("Delete note…", lambda: self.m.remove(self))
         menu.addSeparator()
         self.m.add_actions(menu)

@@ -1,11 +1,11 @@
-"""Browse the existing notes.json recycle bin. Notes are identified by ID, never by row."""
+"""Browse deleted notes and preview earlier local versions of a note."""
 
 from datetime import datetime
 
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 from PyQt5.QtCore import Qt
 
-from sheet import COLORS
+from sheet import COLORS, render_note
 
 LIMIT = 50
 
@@ -30,6 +30,18 @@ def note_icon(color):
     icon = G.QIcon(pix)
     icon.addPixmap(pix, G.QIcon.Selected)
     return icon
+
+
+def make_list():
+    rows = W.QListWidget()
+    rows.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    rows.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
+    rows.setTextElideMode(Qt.ElideRight)
+    rows.setIconSize(C.QSize(20, 20))
+    rows.setStyleSheet(
+        "QListWidget{border:1px solid palette(mid);border-radius:8px;padding:3px;} QListWidget::item{border-radius:5px;padding:7px;} QListWidget::item:hover{background:palette(alternate-base);} QListWidget::item:selected{background:#dcecff; color:#173459;}"
+    )
+    return rows
 
 
 class TrashWindow(W.QDialog):
@@ -67,15 +79,8 @@ class TrashWindow(W.QDialog):
         layout.addLayout(top)
         content = W.QHBoxLayout()
         content.setSpacing(14)
-        self.rows = W.QListWidget()
+        self.rows = make_list()
         self.rows.setAccessibleName("Deleted notes, newest first")
-        self.rows.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.rows.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
-        self.rows.setTextElideMode(Qt.ElideRight)
-        self.rows.setIconSize(C.QSize(20, 20))
-        self.rows.setStyleSheet(
-            "QListWidget{border:1px solid palette(mid);border-radius:8px;padding:3px;} QListWidget::item{border-radius:5px;padding:7px;} QListWidget::item:hover{background:palette(alternate-base);} QListWidget::item:selected{background:#dcecff; color:#173459;}"
-        )
         content.addWidget(self.rows, 4)
         right = W.QVBoxLayout()
         self.date = W.QLabel()
@@ -195,7 +200,7 @@ class TrashWindow(W.QDialog):
             W.QMessageBox.Warning, title, what + " from Note Keep Trash?", parent=self
         )
         box.setInformativeText(
-            "This cannot be undone. Google Keep Trash and your backups will stay intact."
+            "This also deletes local version history for these notes. Google Keep Trash and backups will stay intact."
         )
         confirm = box.addButton(
             "Empty Trash" if all_notes else "Delete", W.QMessageBox.DestructiveRole
@@ -206,3 +211,102 @@ class TrashWindow(W.QDialog):
         box.exec_()
         if box.clickedButton() is confirm:
             self.manager.purge(ids)
+
+
+class VersionWindow(W.QDialog):
+    """Select a saved snapshot without editing the live note until confirmation."""
+
+    def __init__(self, note, current, entries, limit):
+        super().__init__()
+        self.setWindowTitle("Note Keep · Version history")
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.resize(760, 470)
+        self.current = current
+        self.locked = note.get("locked", False)
+        self.entries = entries
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+        title = W.QLabel(f"Version history ({len(entries)})")
+        title.setStyleSheet("font-size:21px;font-weight:bold;")
+        layout.addWidget(title)
+        content = W.QHBoxLayout()
+        content.setSpacing(14)
+        self.rows = make_list()
+        self.rows.setAccessibleName("Local versions, newest first")
+        content.addWidget(self.rows, 4)
+        self.preview = W.QTextEdit()
+        self.preview.setAccessibleName("Version preview")
+        self.preview.setReadOnly(True)
+        self.preview.setFrameShape(W.QFrame.NoFrame)
+        content.addWidget(self.preview, 5)
+        layout.addLayout(content, 1)
+        hint = W.QLabel(
+            "Unlock the note to restore a version."
+            if self.locked
+            else f"Changes are saved locally every 2 minutes. Up to {limit} versions per note."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        actions = W.QHBoxLayout()
+        self.date = W.QLabel()
+        actions.addWidget(self.date, 1)
+        close = W.QPushButton("Close")
+        close.setDefault(True)
+        close.clicked.connect(self.reject)
+        actions.addWidget(close)
+        self.restore = W.QPushButton("Restore this version…")
+        self.restore.setAutoDefault(False)
+        self.restore.setStyleSheet(
+            "QPushButton{background:#2469bd;color:white;font-weight:bold;border:0;border-radius:6px;padding:0 15px;} QPushButton:hover{background:#1e579e;} QPushButton:disabled{background:palette(mid);color:palette(window-text);}"
+        )
+        self.restore.clicked.connect(self.confirm)
+        actions.addWidget(self.restore)
+        for button in (self.restore, close):
+            button.setMinimumHeight(34)
+        layout.addLayout(actions)
+        for saved, body in entries:
+            date = datetime.fromtimestamp(saved).strftime("%Y-%m-%d   %H:%M:%S")
+            label = next(
+                (line.strip() for line in body["text"].splitlines() if line.strip()), "Empty note"
+            )
+            self.rows.addItem(
+                W.QListWidgetItem(
+                    note_icon(COLORS[body["color"] % len(COLORS)]), date + "\n" + label[:120]
+                )
+            )
+        if entries:
+            self.rows.setCurrentRow(0)
+        else:
+            self.rows.addItem("No saved versions yet")
+            self.rows.setEnabled(False)
+        self.rows.currentRowChanged.connect(self.refresh)
+        self.refresh()
+
+    def selected(self):
+        row = self.rows.currentRow()
+        return self.entries[row][1] if 0 <= row < len(self.entries) else self.current
+
+    def refresh(self):
+        body = self.selected()
+        bg = COLORS[body["color"] % len(COLORS)]
+        self.preview.setStyleSheet(
+            f"QTextEdit{{background:{bg};color:#322f38;border-radius:10px;padding:12px;}}"
+        )
+        render_note(self.preview, body)
+        self.restore.setEnabled(not self.locked and body != self.current)
+        self.date.setText("Current note" if body == self.current else "Saved version")
+
+    def confirm(self):
+        box = W.QMessageBox(
+            W.QMessageBox.Question, "Version history", "Restore this version?", parent=self
+        )
+        box.setInformativeText(
+            "Your current edits will be saved in local history first. "
+            "If this note is linked to Keep, its restored text will sync."
+        )
+        restore = box.addButton("Restore", W.QMessageBox.AcceptRole)
+        box.setDefaultButton(box.addButton("Cancel", W.QMessageBox.RejectRole))
+        box.exec_()
+        if box.clickedButton() is restore:
+            self.accept()

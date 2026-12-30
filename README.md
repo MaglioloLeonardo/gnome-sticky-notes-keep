@@ -52,6 +52,10 @@ only while the application is open. Backups run on launch and every 15 minutes.
 - Click the text to format it. Press Escape to hide the ribbon.
 - Right-click for all 16 colors, new notes, duplication, locking, pinning,
   deletion, restore, Keep and backups. Ctrl+N creates a note while focused.
+- Right-click a note and choose **Version history…** or press **Ctrl+Shift+H**
+  to preview and restore earlier versions. Every two minutes, changed notes
+  get a local snapshot. Each note keeps its latest 120 versions. History stays
+  on this computer, separate from Google Keep and the 15-minute backups.
 - Click the panel icon to show or hide notes. Right-click it and select
   **Trash** to browse the 50 most recently deleted notes, search inside
   them, preview, restore or empty the local bin. Right-clicking a note or
@@ -64,8 +68,8 @@ the system tray depend on your window manager. GNOME Shell preferences,
 global shortcuts and monitor profiles are specific to the GNOME edition.
 The [XFCE guide](xfce/README.md) includes file locations and login help.
 
-For an offline check in an isolated profile, run
-`/usr/bin/python3 -I xfce/test_xfce.py` and `/usr/bin/python3 -I xfce/test_update.py`.
+Run the offline checks in isolated profiles with
+`/usr/bin/python3 -I xfce/test_xfce.py`, `/usr/bin/python3 -I xfce/test_history.py` and `/usr/bin/python3 -I xfce/test_update.py`.
 
 ## GNOME installation
 

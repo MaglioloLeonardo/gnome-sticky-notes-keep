@@ -3,9 +3,11 @@
 import fcntl
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 from PyQt5 import QtCore as C
@@ -17,6 +19,8 @@ ROOT = Path(__file__).resolve().parent
 SHARE = Path.home() / ".local/share"
 DATA = SHARE / "sticky-notes"
 STORE = DATA / "notes.json"
+HISTORY = DATA / "versions.sqlite3"
+VERSION_LIMIT = 120
 KEEP = SHARE / "sticky-notes-keep"
 CRED = KEEP / "credentials.json"
 ENV = KEEP / "xfce-venv/bin/python"
@@ -25,7 +29,7 @@ ICON = ROOT / "note.svg"
 sys.path.insert(0, str(ROOT))
 from drag import Drags
 from sheet import COLORS, Note
-from trash import LIMIT, TrashWindow
+from trash import LIMIT, TrashWindow, VersionWindow
 from updates_ui import Updates
 
 START = Path.home() / ".config/autostart/it.stickynotes.Keep.desktop"
@@ -66,6 +70,69 @@ def save_store(d):
     os.replace(f.name, STORE)
 
 
+def snapshot(note):
+    # Exclude window geometry, locks, sync metadata and the note ID.
+    return dict(
+        text=note.get("text", ""),
+        spans=note.get("spans", []),
+        sizes=note.get("sizes", []),
+        size=note.get("size", 13),
+        color=note.get("color", 0),
+    )
+
+
+class Versions:
+    """Local only. Keep and the ordinary notes.json backups never read this database."""
+
+    def open(self):
+        db = sqlite3.connect(HISTORY, timeout=0.25)
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS versions (
+            id INTEGER PRIMARY KEY, note INTEGER NOT NULL,
+            saved_at INTEGER NOT NULL, content TEXT NOT NULL)"""
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS by_note ON versions(note, id)")
+        return db
+
+    def capture(self, notes):
+        with closing(self.open()) as db, db:
+            for note in notes:
+                key = note["id"]
+                content = snapshot(note)
+                last = db.execute(
+                    "SELECT content FROM versions WHERE note=? ORDER BY id DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+                if last and json.loads(last[0]) == content:
+                    continue
+                if not last and not content["text"]:
+                    continue
+                db.execute(
+                    "INSERT INTO versions(note, saved_at, content) VALUES (?, ?, ?)",
+                    (key, int(time.time()), json.dumps(content, ensure_ascii=False)),
+                )
+                db.execute(
+                    """DELETE FROM versions WHERE note=? AND id <= (
+                       SELECT id FROM versions WHERE note=? ORDER BY id DESC LIMIT 1 OFFSET ?
+                    )""",
+                    (key, key, VERSION_LIMIT),
+                )
+
+    def read(self, key):
+        with closing(self.open()) as db:
+            return [
+                (saved, json.loads(body))
+                for saved, body in db.execute(
+                    "SELECT saved_at, content FROM versions WHERE note=? ORDER BY id DESC",
+                    (key,),
+                )
+            ]
+
+    def forget(self, ids):
+        with closing(self.open()) as db, db:
+            db.executemany("DELETE FROM versions WHERE note=?", [(key,) for key in ids])
+
+
 class Manager:
     def __init__(self, app):
         self.app = app
@@ -82,6 +149,10 @@ class Manager:
             if (KEEP / "auth-expired.txt").is_file()
             else ("Sync now" if CRED.is_file() else "Connect Keep")
         )
+        self.versions = Versions()
+        self.expired = set()
+        self.version_timer = timer(120000, self.record_versions)
+        self.version_timer.setTimerType(C.Qt.PreciseTimer)
         self.saver = timer(300, self.flush, True)
         self.push = timer(2100, self.sync, True)
         self.pull = timer(30000, self.sync)
@@ -107,6 +178,7 @@ class Manager:
         if not self.windows:
             self.new()
         self.flush()
+        self.record_versions()
         self.backup()
         if CRED.is_file():
             C.QTimer.singleShot(800, self.sync)
@@ -163,7 +235,7 @@ class Manager:
             + ("Launch at login is enabled." if active else "Launch at login is disabled.")
             + "\n\nIn XFCE, open Session and Startup → Application Autostart to change this.\n\n"
             "Notes are saved on this computer and backed up every 15 minutes.\n"
-            "Ctrl+N creates a note. Ctrl+Shift+T opens Trash. Right-click a note for colors, updates and Google Keep.\n\n"
+            "Ctrl+N creates a note. Ctrl+Shift+H opens its local version history. Ctrl+Shift+T opens Trash. Right-click for colors, updates and Google Keep.\n\n"
             "Keep syncs only notes created here. Deleting a linked note moves it to Trash in both apps."
         )
 
@@ -236,7 +308,9 @@ class Manager:
     def discard(self, w):
         self.data["notes"].remove(w.n)
         w.n["deleted_at"] = int(time.time())
-        self.data["trash"] = (self.data["trash"] + [w.n])[-LIMIT:]
+        trash = self.data["trash"] + [w.n]
+        self.expired.update(n["id"] for n in trash[:-LIMIT])
+        self.data["trash"] = trash[-LIMIT:]
         self.windows.pop(w.n["id"])
         w.hide()
         w.deleteLater()
@@ -304,7 +378,60 @@ class Manager:
         self.data["trash"] = [n for n in previous if n["id"] not in ids]
         if not self.flush():
             self.data["trash"] = previous
+        else:
+            self.expired.update(n["id"] for n in previous if n["id"] in ids)
+            self.purge_versions()
         self.refresh_trash()
+
+    def purge_versions(self):
+        if self.expired:
+            try:
+                self.versions.forget(self.expired)
+                self.expired.clear()
+            except sqlite3.Error:
+                self.set_status("Could not remove local versions")
+
+    def record_versions(self):
+        try:
+            self.versions.capture(self.data["notes"])
+        except (sqlite3.Error, ValueError):
+            self.set_status("Could not save version history")
+
+    def show_versions(self, key):
+        window = self.windows.get(key)
+        if not window:
+            return
+        try:
+            entries = self.versions.read(key)
+        except (sqlite3.Error, ValueError):
+            return self.info(
+                "Could not open local version history. Check disk space and permissions."
+            )
+        dialog = VersionWindow(window.n, snapshot(window.n), entries, VERSION_LIMIT)
+        if dialog.exec_() == W.QDialog.Accepted and self.windows.get(key) is window:
+            self.restore_version(window, dialog.selected())
+        dialog.deleteLater()
+
+    def restore_version(self, window, content):
+        note = window.n
+        previous = snapshot(note)
+        if note.get("locked") or previous == content or self.windows.get(note["id"]) is not window:
+            return
+        # A restore can happen before the next timer tick. Save any pending
+        # edits first, even if the oldest row is evicted by this write.
+        try:
+            self.versions.capture([note])
+        except (sqlite3.Error, ValueError):
+            return self.info("Could not save the current version. Your note was left unchanged.")
+        note.update(content)
+        if not self.flush():
+            note.update(previous)
+            return
+        window.editor.load()
+        window.ribbon.refresh()
+        window.update()
+        window.queue_fit()
+        self.push.start()
 
     def changed(self, content=False):
         if self.closing:
@@ -327,6 +454,7 @@ class Manager:
                 )
             return False
         self.in_error = False
+        self.purge_versions()
         return True
 
     def backup(self):

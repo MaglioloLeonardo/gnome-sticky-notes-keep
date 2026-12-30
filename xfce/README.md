@@ -48,6 +48,25 @@ Note Keep saves automatically and backs up on launch and every 15 minutes.
 Global shortcuts, GNOME Shell preferences and per-monitor layouts are
 specific to GNOME. Run one edition at a time to avoid conflicting edits.
 
+## Version history
+
+Right-click a note and choose **Version history…** or press **Ctrl+Shift+H**.
+Select a date on the left to preview that version. Choose **Restore this
+version…** and confirm with **Restore**. To keep the note as it is, click
+**Close**. Unlock a locked note before restoring it.
+
+The app records the starting contents of existing notes. Every two minutes
+while the app is open, it saves a new version only if text, formatting,
+font size or color has changed. Moving and resizing a window do not add
+versions. Each note has its own limit of **120 versions**. A new version
+replaces the oldest one when the limit is reached.
+
+A restore first saves any edits made since the last check. It keeps the
+note's position and window settings. History stays on this computer. If
+the note is linked to Keep, its restored text syncs like any other edit.
+History stays available when you recover a note from Trash. Permanently
+deleting the note or letting it fall out of Trash removes its history.
+
 ## Trash
 
 Right-click the panel icon and select **Trash**. The number beside it shows
@@ -85,6 +104,7 @@ pause.
 ## Files
 
 - `~/.local/share/sticky-notes/notes.json` holds your notes and Trash.
+- `~/.local/share/sticky-notes/versions.sqlite3` holds local version history.
 - `~/.local/share/sticky-notes-backup/` is the default backup location.
 - `~/.local/share/sticky-notes-keep/` holds private libraries, credentials and cache.
 - `~/.local/share/sticky-notes-xfce/` contains the program.

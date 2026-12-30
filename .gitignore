@@ -2,6 +2,8 @@
 *.json
 !config.example.json
 *.jsonl
+*.sqlite3
+*.sqlite3-*
 auth-expired.txt
 conflicts/
 .env*
