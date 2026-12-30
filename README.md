@@ -1,12 +1,13 @@
 # GNOME sticky notes, synced with Google Keep
 
-Desktop sticky notes for GNOME/Wayland, built on johanan's
+Desktop sticky notes for GNOME/Wayland and [XFCE/X11](#xfce--x11), built on johanan's
 [Sticky Notes](https://github.com/johanan-23/gnome-sticky-notes) extension with
 local patches and tools around it.
 
 - **Google Keep mirror**, both ways: desktop → Keep within seconds, Keep →
-  desktop every 30 seconds. It covers only notes that started as a sticky note;
-  the rest of your Keep is neither read nor changed.
+  desktop every 30 seconds. It covers only notes that started as a sticky note.
+  Other Keep notes are excluded from the desktop mirror. The client can
+  download and cache other Keep notes locally.
 - **Positions per monitor configuration**: unplug a screen, plug it back in, and
   every note returns to where it was.
 - **Send to Obsidian** with a button on the note.
@@ -18,7 +19,44 @@ local patches and tools around it.
 
 Tested on Ubuntu 26.04, GNOME Shell 50, Wayland.
 
-## Installation
+## XFCE / X11
+
+The XFCE edition renders the Sticky Notes v10 design in Qt. It shares the
+GNOME note format, Keep bridge and backup command. You can run it on XFCE
+without starting GNOME Shell. Run one edition at a time for a given account.
+
+![Two XFCE notes, at rest and with the formatting ribbon open](docs/xfce.png)
+
+On Debian or Ubuntu with XFCE, install the runtime dependencies if needed.
+
+```bash
+sudo apt install python3-pyqt5 python3-pyqt5.qtsvg python3-venv python3-pip adwaita-icon-theme zenity
+bash install.sh --xfce
+```
+
+The installer adds **Note Keep** to your application menu and XFCE autostart.
+It uses your normal user account. Run the same command after pulling an update.
+Use `bash install.sh --xfce --install-only` to install without opening windows.
+Use `bash install.sh --xfce --without-keep` to launch a local-only session.
+On the first normal launch, Keep setup is optional. Right-click a note to
+connect later. Keep sync checks every 30 seconds, pushes after edits and runs
+only while the application is open. Backups run on launch and every 15 minutes.
+
+- Drag the top strip to move a note. Drag the lower-right corner to resize it.
+- Click the text to format it. Press Escape to hide the ribbon.
+- Right-click for all 16 colors, new notes, duplication, locking, pinning,
+  deletion, restore, Keep and backups. Ctrl+N creates a note while focused.
+- Use the panel icon, where available, to show or hide notes.
+
+XFCE uses desktop windows. Window stacking, workspaces, text rendering and
+the system tray depend on your window manager. GNOME Shell preferences,
+global shortcuts and monitor profiles are specific to the GNOME edition.
+The [Italian XFCE guide](xfce/LEGGIMI.md) includes file locations and login help.
+
+For an offline check in an isolated profile, run
+`/usr/bin/python3 -I xfce/test_xfce.py`.
+
+## GNOME installation
 
 You need `python3` with `venv`, `gjs` and `unzip`.
 
@@ -36,7 +74,7 @@ extensions.
 | `--without-keep` | no Google Keep mirror |
 | `--with-reviewer` | also install the writing reviewer |
 
-## Configuration
+## GNOME configuration
 
 You provide your personal data **once**, in a JSON file shaped like
 [`config.example.json`](config.example.json):
@@ -77,7 +115,7 @@ settings.
 > <https://myaccount.google.com/device-activity>. `gkeepapi` uses an unofficial
 > API that Google can change at any time.
 
-## Commands
+## GNOME commands
 
 | Command | What it does |
 |---|---|
@@ -102,6 +140,7 @@ bin/                  commands and patches
 keep/                 Google Keep bridge
 systemd/              timers and watchers
 reviewer/             optional module
+xfce/                 XFCE installer, Qt interface and offline tests
 docs/details.md       design choices, patches, known limits
 ```
 

@@ -70,7 +70,8 @@ of the text, so `sticky-notes-patch` skips these:
 
 The mirror covers **only the Keep notes this tool created from a sticky note**.
 Each pair is recorded by identifier in `state.json`. A note created inside Keep
-never shows up on the desktop and is never read, changed or deleted. The label is
+never shows up on the desktop and is never changed or deleted by the mirror.
+The gkeepapi client may download and cache it during synchronization. The label is
 only a visual filter: adding it by hand to another note has no effect.
 
 ### What is mirrored

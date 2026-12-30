@@ -1,0 +1,492 @@
+#!/usr/bin/python3
+"""XFCE/X11 front end for MaglioloLeonardo's gnome-sticky-notes-keep."""
+import fcntl
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from PyQt5 import QtCore as C
+from PyQt5 import QtGui as G
+from PyQt5 import QtWidgets as W
+
+os.umask(0o077)
+ROOT = Path(__file__).resolve().parent
+SHARE = Path.home() / ".local/share"
+DATA = SHARE / "sticky-notes"
+STORE = DATA / "notes.json"
+KEEP = SHARE / "sticky-notes-keep"
+CRED = KEEP / "credentials.json"
+ENV = KEEP / "xfce-venv/bin/python"
+ICON = ROOT / "note.svg"
+# -I omits the script directory. Import only the installed sibling module.
+sys.path.insert(0, str(ROOT))
+from sheet import COLORS, Note
+
+START = Path.home() / ".config/autostart/it.stickynotes.Keep.desktop"
+
+
+def timer(ms, fn, single=False):
+    t = C.QTimer()
+    t.setInterval(ms)
+    t.setSingleShot(single)
+    t.timeout.connect(fn)
+    if not single:
+        t.start()
+    return t
+
+
+def load_store():
+    if not STORE.exists():
+        if (KEEP / "state.json").is_file():
+            raise ValueError("Ripristina notes.json dal backup prima di riattivare Keep.")
+        return dict(version=1, hidden=False, next_id=1, notes=[], trash=[])
+    d = json.loads(STORE.read_text())
+    if not isinstance(d.get("notes"), list) or not isinstance(d.get("trash", []), list):
+        raise ValueError("archivio non valido")
+    d.setdefault("trash", [])
+    ids = [n["id"] for n in d["notes"] + d["trash"]]
+    if len(set(ids)) != len(ids) or not all(isinstance(i, int) and i > 0 for i in ids):
+        raise ValueError("identificatori delle note non validi")
+    d["next_id"] = max(d.get("next_id", 1), max(ids, default=0) + 1)
+    return d
+
+
+def save_store(d):
+    with tempfile.NamedTemporaryFile("w", dir=DATA, delete=False) as f:
+        json.dump(d, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, STORE)
+
+
+class Manager:
+    def __init__(self, app):
+        self.app = app
+        self.local_only = "--without-keep" in sys.argv
+        self.windows = {}
+        self.closing = False
+        self.busy = None
+        self.pending = False
+        self.in_error = False
+        self.data = load_store()
+        self.state = (
+            "Rinnova accesso"
+            if (KEEP / "auth-expired.txt").is_file()
+            else ("Sincronizza" if CRED.is_file() else "Collega Keep")
+        )
+        self.saver = timer(300, self.flush, True)
+        self.push = timer(2100, self.sync, True)
+        self.pull = timer(30000, self.sync)
+        self.snap = timer(900000, self.backup)
+        self.raise_timer = timer(1200, self.check_raise)
+        self.watchdog = timer(120000, self.stop_worker, True)
+        self.backup_proc = None
+        self.tray = None
+        if W.QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = W.QSystemTrayIcon(G.QIcon(str(ICON)), app)
+            self.tray_menu = W.QMenu()
+            self.tray_menu.aboutToShow.connect(self.build_tray)
+            self.tray.setContextMenu(self.tray_menu)
+            self.tray.activated.connect(self.tray_click)
+            self.tray.setToolTip("Note Keep · " + self.state)
+            self.tray.show()
+        for n in self.data["notes"]:
+            self.open_note(n)
+        if not self.windows:
+            self.new()
+        self.flush()
+        self.backup()
+        if CRED.is_file():
+            C.QTimer.singleShot(800, self.sync)
+        elif "--connect-keep" in sys.argv and "--autostart" not in sys.argv:
+            C.QTimer.singleShot(350, self.connect_keep)
+        app.aboutToQuit.connect(self.quit)
+        app.commitDataRequest.connect(lambda session: self.flush())
+        app.screenRemoved.connect(lambda s: C.QTimer.singleShot(800, self.clamp_all))
+
+    def tray_click(self, reason):
+        if reason == W.QSystemTrayIcon.Trigger:
+            self.toggle_visible()
+
+    def toggle_visible(self):
+        if any(w.isVisible() and not w.isMinimized() for w in self.windows.values()):
+            for w in self.windows.values():
+                w.hide()
+        else:
+            self.reveal()
+
+    def build_tray(self):
+        self.tray_menu.clear()
+        self.tray_menu.addAction("Nuova nota", self.new)
+        self.tray_menu.addAction("Mostra o nascondi note", self.toggle_visible)
+        self.add_actions(self.tray_menu)
+
+    def add_actions(self, menu):
+        menu.addAction("Mostra tutte", self.reveal)
+        if not self.local_only:
+            menu.addAction("Google Keep · " + self.state, self.action)
+            if CRED.is_file():
+                menu.addAction("Rinnova accesso…", self.connect_keep)
+        menu.addAction("Backup adesso", self.backup)
+        if self.data["trash"]:
+            menu.addAction("Ripristina ultima nota eliminata", self.restore)
+        menu.addAction("Guida e avvio automatico", self.help)
+        menu.addAction("Esci e salva", W.QApplication.quit)
+
+    def parent(self):
+        return next(
+            (w for w in self.windows.values() if w.isActiveWindow()),
+            next(iter(self.windows.values()), None),
+        )
+
+    def info(self, msg):
+        W.QMessageBox.information(self.parent(), "Note Keep", msg)
+
+    def help(self):
+        active = START.is_file() and "Hidden=true" not in START.read_text()
+        self.info(
+            ("Avvio automatico attivo." if active else "Avvio automatico disattivato.")
+            + "\n\nIn XFCE puoi gestirlo in Sessione e avvio → Avvio automatico.\n\n"
+            "Le note sono salvate sul computer. Il backup viene eseguito ogni 15 minuti.\n"
+            "Ctrl+N crea una nota. Il tasto destro apre colori, comandi e Google Keep.\n\n"
+            "Keep sincronizza solo le note nate qui. Le cancellazioni si propagano in entrambe le direzioni."
+        )
+
+    def check_raise(self):
+        path = DATA / "show-xfce"
+        if path.exists():
+            path.unlink(missing_ok=True)
+            self.reveal()
+
+    def reveal(self):
+        for w in self.windows.values():
+            w.showNormal()
+            w.raise_()
+        if self.windows:
+            self.parent().activateWindow()
+
+    def clamp_all(self):
+        for w in self.windows.values():
+            w.clamp()
+
+    def open_note(self, n):
+        w = Note(self, n)
+        self.windows[n["id"]] = w
+        w.show()
+
+    def new(self, duplicate=None):
+        k = self.data["next_id"]
+        n = dict(
+            id=k,
+            text="",
+            w=230,
+            h=180,
+            size=13,
+            color=len(self.data["notes"]) % len(COLORS),
+            spans=[],
+            sizes=[],
+            workspace=0,
+            homes={},
+            on_top=False,
+            locked=False,
+        )
+        if isinstance(duplicate, dict):
+            n.update(duplicate, id=k, homes={}, locked=False)
+        area = (self.app.screenAt(G.QCursor.pos()) or self.app.primaryScreen()).availableGeometry()
+        obstacles = [w.geometry().adjusted(-15, -15, 15, 15) for w in self.windows.values()]
+        choices = [
+            C.QPoint(x, y)
+            for y in range(area.top() + 16, area.bottom() - n["h"] + 1, n["h"] + 16)
+            for x in range(area.left() + 16, area.right() - n["w"] + 1, n["w"] + 16)
+        ]
+        choices.sort(key=lambda pos: (pos - G.QCursor.pos()).manhattanLength())
+        origin = next(
+            (
+                pos
+                for pos in choices
+                if not any(r.intersects(C.QRect(pos, C.QSize(n["w"], n["h"]))) for r in obstacles)
+            ),
+            area.topLeft() + C.QPoint(24, 24) * ((k - 1) % 8 + 1),
+        )
+        n.update(x=origin.x(), y=origin.y())
+        self.data["next_id"] = k + 1
+        self.data["notes"].append(n)
+        self.open_note(n)
+        self.changed(bool(n["text"]))
+
+    def discard(self, w):
+        self.data["notes"].remove(w.n)
+        self.data["trash"] = (self.data["trash"] + [w.n])[-50:]
+        self.windows.pop(w.n["id"])
+        w.hide()
+        w.deleteLater()
+
+    def remove(self, w):
+        msg = "Spostare la nota nel cestino? Se collegata, sarà cestinata anche in Keep."
+        if (
+            W.QMessageBox.question(
+                w, "Elimina nota", msg, W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No
+            )
+            != W.QMessageBox.Yes
+        ):
+            return
+        if w.n["id"] not in self.windows:
+            return
+        self.discard(w)
+        if not self.windows:
+            self.new()
+        self.changed(True)
+        self.flush()
+
+    def restore(self):
+        if self.data["trash"]:
+            n = self.data["trash"].pop()
+            self.data["notes"].append(n)
+            self.open_note(n)
+            self.changed(True)
+
+    def changed(self, content=False):
+        if self.closing:
+            return
+        self.saver.start()
+        if content:
+            self.push.start()
+
+    def flush(self):
+        self.saver.stop()
+        try:
+            save_store(self.data)
+        except OSError:
+            if not self.in_error:
+                self.in_error = True
+                W.QMessageBox.critical(
+                    self.parent(),
+                    "Note Keep",
+                    "Impossibile salvare. Verifica spazio e permessi prima di uscire.",
+                )
+            return False
+        self.in_error = False
+        return True
+
+    def backup(self):
+        if self.backup_proc and self.backup_proc.state() != C.QProcess.NotRunning:
+            return
+        if self.saver.isActive() and not self.flush():
+            return
+        p = self.backup_proc = C.QProcess()
+        p.finished.connect(lambda code, status: self.set_status("Errore backup") if code else None)
+        p.start(str(ROOT / "kit/bin/sticky-notes-backup"), [])
+
+    def quit(self):
+        self.closing = True
+        self.flush()
+        if self.busy and not self.busy.waitForFinished(1800):
+            self.stop_worker()
+        if self.backup_proc:
+            self.backup_proc.waitForFinished(1500)
+
+    def set_status(self, s):
+        self.state = s
+        if self.tray:
+            self.tray.setToolTip("Note Keep · " + s)
+
+    def action(self):
+        if not CRED.is_file() or (KEEP / "auth-expired.txt").is_file() or not ENV.exists():
+            self.connect_keep()
+        else:
+            self.sync()
+
+    def connect_keep(self):
+        if self.busy:
+            return
+        self.set_status("Preparazione…")
+        self.worker("prepare")
+
+    def login(self):
+        d = W.QDialog(self.parent())
+        d.setWindowTitle("Note Keep  ·  Collega Google Keep")
+        d.setMinimumWidth(465)
+        d.setStyleSheet(
+            'QDialog {background:#f8f8fb;} QLabel {color:#282939;font:14px "DejaVu Sans";letter-spacing:0;} QLineEdit {color:#252936;background:white;border:1px solid #c5c6d5;border-radius:5px;padding:8px;font-size:14px;} QLineEdit:focus {border:1px solid #2763be;} QPushButton {padding:7px 12px;}'
+        )
+        layout = W.QVBoxLayout(d)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+        helptext = W.QLabel(
+            "<b>Accesso tramite gkeepapi</b><br><br>"
+            'Apri in una finestra privata <a href="https://accounts.google.com/EmbeddedSetup">Google EmbeddedSetup</a>. '
+            "Accedi e accetta. Con Ctrl+Maiusc+I cerca il cookie <b>oauth_token</b> di accounts.google.com in Applicazione o Archiviazione. "
+            "Incollalo qui subito. Non inserire la password.<br><br>"
+            "Il programma usa un servizio non ufficiale. Il token permanente dà ampio accesso al tuo account Google. "
+            "Il token e la cache delle note vengono salvati in locale, con accesso riservato al tuo utente.<br><br>"
+            "Verranno sincronizzate le note create sul desktop, incluse le cancellazioni."
+        )
+        helptext.setOpenExternalLinks(True)
+        helptext.setWordWrap(True)
+        helptext.setMaximumWidth(435)
+        layout.addWidget(helptext)
+        email = W.QLineEdit()
+        email.setPlaceholderText("Indirizzo email Google")
+        token = W.QLineEdit()
+        token.setEchoMode(W.QLineEdit.Password)
+        token.setPlaceholderText("Valore temporaneo di oauth_token")
+        layout.addWidget(email)
+        layout.addWidget(token)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel | W.QDialogButtonBox.Ok)
+        buttons.button(W.QDialogButtonBox.Ok).setText("Collega e sincronizza")
+        buttons.button(W.QDialogButtonBox.Cancel).setText("Annulla")
+        buttons.accepted.connect(d.accept)
+        buttons.rejected.connect(d.reject)
+        buttons.button(W.QDialogButtonBox.Ok).setStyleSheet(
+            "background:#2857a1;color:white;font-weight:bold;border-radius:5px;"
+        )
+        layout.addWidget(buttons)
+        if (
+            d.exec_() == W.QDialog.Accepted
+            and "@" in email.text()
+            and token.text().strip().startswith("oauth2_")
+        ):
+            self.set_status("Accesso…")
+            self.worker("login", dict(email=email.text().strip(), oauth_token=token.text().strip()))
+        else:
+            if d.result() == W.QDialog.Accepted:
+                self.info("Controlla indirizzo email e cookie oauth_token.")
+            self.set_status("Sincronizza" if CRED.is_file() else "Collega Keep")
+        token.clear()
+        d.deleteLater()
+
+    def sync(self):
+        if (
+            self.local_only
+            or self.closing
+            or not CRED.is_file()
+            or (KEEP / "auth-expired.txt").is_file()
+        ):
+            return
+        if self.busy:
+            self.pending = True
+            return
+        if not ENV.exists():
+            self.set_status("Configura Keep")
+            return
+        if (self.saver.isActive() and not self.flush()) or self.in_error:
+            return
+        self.before = {str(n["id"]): n["text"] for n in self.data["notes"]}
+        self.set_status("Sincronizzo…")
+        self.worker("sync")
+
+    def stop_worker(self):
+        if self.busy:
+            self.busy.kill()
+            self.busy.waitForFinished(1000)
+
+    def worker(self, mode, payload=None):
+        p = self.busy = C.QProcess()
+        p.finished.connect(lambda *a: self.finished(p, mode))
+        p.errorOccurred.connect(
+            lambda err: self.finished(p, mode) if err == C.QProcess.FailedToStart else None
+        )
+        self.watchdog.start()
+        p.start(
+            "/usr/bin/python3" if mode == "prepare" else str(ENV),
+            ["-I", str(ROOT / "bridge.py"), mode],
+        )
+        if payload:
+            p.write(json.dumps(payload).encode())
+        p.closeWriteChannel()
+
+    def finished(self, p, mode):
+        if self.busy is not p:
+            return
+        self.watchdog.stop()
+        self.busy = None
+        try:
+            out = json.loads(bytes(p.readAllStandardOutput()))
+        except ValueError:
+            out = {"error": mode}
+        p.deleteLater()
+        if self.closing:
+            return
+        if mode == "prepare":
+            if out.get("ready"):
+                self.login()
+            else:
+                self.set_status("Riprova Keep")
+                self.info(
+                    "Non ho potuto installare le librerie di Keep. Controlla la rete e riprova. Le note locali restano disponibili."
+                )
+        elif mode == "login":
+            if out.get("ok"):
+                self.sync()
+            else:
+                self.set_status("Riprova Keep")
+                self.info(
+                    "È già collegato un altro account."
+                    if out.get("error") == "account"
+                    else "Accesso non riuscito. Verifica la rete e riprova con un nuovo oauth_token."
+                )
+        elif "error" in out:
+            self.set_status(
+                {"auth": "Rinnova accesso", "network": "Senza rete"}.get(
+                    out["error"], "Riprova Keep"
+                )
+            )
+        else:
+            self.merge(out)
+            self.set_status("Keep  ·  " + C.QTime.currentTime().toString("HH:mm"))
+        if self.pending:
+            self.pending = False
+            self.push.start()
+
+    def merge(self, out):
+        for key in list(out["texts"]) + out["remove"]:
+            w = self.windows.get(int(key))
+            if not w or w.n["text"] != self.before.get(key):
+                self.pending = True
+                continue
+            if key in out["remove"]:
+                self.discard(w)
+            else:
+                text, spans, sizes = out["texts"][key]
+                w.n.update(text=text, spans=spans, sizes=sizes)
+                w.editor.load()
+                w.queue_fit()
+                w.ribbon.refresh()
+        if not self.windows:
+            self.new()
+        if out["texts"] or out["remove"]:
+            self.flush()
+
+
+def main():
+    app = W.QApplication(sys.argv)
+    app.setApplicationName("Note Keep")
+    app.setDesktopFileName("it.stickynotes.Keep")
+    app.setWindowIcon(G.QIcon(str(ICON)))
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    if not G.QIcon.themeName():
+        G.QIcon.setThemeName("Adwaita")
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = (DATA / "xfce.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if "--autostart" not in sys.argv:
+            (DATA / "show-xfce").touch()
+        return 0
+    try:
+        app.manager = Manager(app)
+    except Exception as exc:
+        W.QMessageBox.critical(
+            None, "Note Keep", "Impossibile aprire le note. Archivio conservato.\n" + str(exc)
+        )
+        return 1
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

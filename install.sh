@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Installs the sticky notes setup described in README.md.
 #
+#   ./install.sh --xfce [--install-only] [--without-keep]
 #   ./install.sh [--config my-config.json] [--without-keep] [--with-reviewer]
 #
 # Idempotent: safe to run again, it repairs what is missing and leaves the rest.
 set -euo pipefail
 
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" == "--xfce" ]]; then
+  shift
+  exec /usr/bin/python3 -I "$KIT/xfce/start.py" "$@"
+fi
 UUID="sticky-notes@johanan.in"
 EXTDIR="$HOME/.local/share/gnome-shell/extensions/$UUID"
 BIN="$HOME/.local/bin"
