@@ -40,10 +40,10 @@ INK = "#322f38"
 SIZES = (8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 28, 32)
 MARK = re.compile(r"^( *)([☐☑•]\ufe0e? ?)?")
 STYLES = (
-    (1, "bold", "Grassetto", "B"),
-    (2, "italic", "Corsivo", "I"),
-    (4, "underline", "Sottolineato", "U"),
-    (8, "strikethrough", "Barrato", "S"),
+    (1, "bold", "Bold", "B"),
+    (2, "italic", "Italic", "I"),
+    (4, "underline", "Underline", "U"),
+    (8, "strikethrough", "Strikethrough", "S"),
 )
 
 
@@ -351,23 +351,23 @@ class Ribbon(W.QWidget):
             layout.addWidget(b)
             self.markers.append(b)
         for key, icon, title, glyph in [
-            ("check", "checkbox", "Casella di controllo", "☐"),
-            ("bullet", "view-list-bullet", "Elenco puntato", "•"),
+            ("check", "checkbox", "Checkbox", "☐"),
+            ("bullet", "view-list-bullet", "Bulleted list", "•"),
         ]:
             b = tool(icon, title, lambda v=key: ed.lines(v), glyph)
             b.setCheckable(True)
             layout.addWidget(b)
             self.markers.append(b)
-        layout.addWidget(tool("document-send", "Invia a Obsidian", sheet.obsidian, "↗"))
-        layout.addWidget(tool("zoom-out", "Riduci testo", lambda: ed.step(-1), "−"))
+        layout.addWidget(tool("document-send", "Send to Obsidian", sheet.obsidian, "↗"))
+        layout.addWidget(tool("zoom-out", "Decrease font size", lambda: ed.step(-1), "−"))
         self.label = W.QLabel("13")
         self.label.setFixedWidth(24)
         self.label.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.label)
-        layout.addWidget(tool("zoom-in", "Ingrandisci testo", lambda: ed.step(1), "+"))
+        layout.addWidget(tool("zoom-in", "Increase font size", lambda: ed.step(1), "+"))
         self.row.setFixedSize(layout.sizeHint())
-        self.prev = tool("go-previous", "Strumenti precedenti", lambda: self.scroll(-1), "‹")
-        self.next = tool("go-next", "Altri strumenti", lambda: self.scroll(1), "›")
+        self.prev = tool("go-previous", "Previous tools", lambda: self.scroll(-1), "‹")
+        self.next = tool("go-next", "More tools", lambda: self.scroll(1), "›")
         for b in (self.prev, self.next):
             b.setParent(self.clip)
             b.setObjectName("arrow")
@@ -577,7 +577,7 @@ class Note(W.QWidget):
     def obsidian(self):
         text = self.n.get("text", "")
         if not text.strip():
-            return self.m.info("La nota è vuota.")
+            return self.m.info("This note is empty.")
         cfg = Path.home() / ".config/sticky-notes-kit/config.json"
         try:
             settings = json.loads(cfg.read_text()) if cfg.is_file() else {}
@@ -586,7 +586,7 @@ class Note(W.QWidget):
             ).expanduser()
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             line = next(s for s in text.splitlines() if s.strip())
-            title = re.sub(r'[☐☑\ufe0e•/\\:*?"<>|#^\[\]\x00-\x1f]', "", line).strip()[:60] or "Nota"
+            title = re.sub(r'[☐☑\ufe0e•/\\:*?"<>|#^\[\]\x00-\x1f]', "", line).strip()[:60] or "Note"
             path = folder / (title + ".md")
             stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -597,7 +597,7 @@ class Note(W.QWidget):
                     else f"---\ncreated: {stamp}\nsource: sticky-note\n---\n\n"
                 )
                 f.write(prefix + text + "\n")
-            self.m.info("Salvata in " + str(path))
+            self.m.info("Saved to " + str(path))
         except (OSError, ValueError) as err:
             self.m.info(str(err))
 
@@ -614,18 +614,18 @@ class Note(W.QWidget):
     def build_menu(self):
         menu = W.QMenu(self)
         menu.setStyleSheet(
-            "QMenu {padding:6px;border:1px solid palette(mid);border-radius:12px;} QMenu::item {border-radius:7px;padding:6px 21px;} QMenu::item:selected {background:palette(highlight);color:palette(highlighted-text);}"
+            "QMenu {padding:6px;border:1px solid palette(mid);border-radius:12px;} QMenu::item {border-radius:7px;padding:3px 21px;} QMenu::item:selected {background:palette(highlight);color:palette(highlighted-text);}"
         )
         panel = W.QWidget()
         grid = W.QGridLayout(panel)
         grid.setContentsMargins(10, 6, 10, 5)
         grid.setSpacing(6)
-        grid.addWidget(W.QLabel("Colore"), 0, 0, 1, 8)
+        grid.addWidget(W.QLabel("Color"), 0, 0, 1, 8)
         border = menu.palette().color(G.QPalette.WindowText).name()
         for i, k in enumerate(SWATCHES):
             b = W.QPushButton()
             b.setFixedSize(22, 22)
-            b.setAccessibleName("Colore " + str(k + 1))
+            b.setAccessibleName("Color " + str(k + 1))
             b.setCheckable(True)
             b.setChecked(k == self.n.get("color", 0) % 16)
             b.setStyleSheet(
@@ -642,11 +642,11 @@ class Note(W.QWidget):
         sel = ed.textCursor().hasSelection()
         rw = not ed.isReadOnly()
         for icon, name, fn, ok in [
-            ("cut", "Taglia", ed.cut, rw and sel),
-            ("copy", "Copia", ed.copy, sel),
-            ("paste", "Incolla", ed.paste, rw and ed.canPaste()),
-            ("undo", "Annulla", ed.undo, rw and ed.document().isUndoAvailable()),
-            ("redo", "Ripeti", ed.redo, rw and ed.document().isRedoAvailable()),
+            ("cut", "Cut", ed.cut, rw and sel),
+            ("copy", "Copy", ed.copy, sel),
+            ("paste", "Paste", ed.paste, rw and ed.canPaste()),
+            ("undo", "Undo", ed.undo, rw and ed.document().isUndoAvailable()),
+            ("redo", "Redo", ed.redo, rw and ed.document().isRedoAvailable()),
         ]:
             b = tool("edit-" + icon, name, lambda action=fn: (menu.close(), action()), name[0])
             b.setEnabled(ok)
@@ -657,17 +657,17 @@ class Note(W.QWidget):
         action.setDefaultWidget(panel)
         menu.addAction(action)
         menu.addSeparator()
-        menu.addAction("Nuova nota", self.m.new)
-        menu.addAction("Duplica", lambda: self.m.new(copy.deepcopy(self.n)))
-        menu.addAction("Blocca" if rw else "Sblocca", self.lock)
-        pin = menu.addAction("Sempre in primo piano", self.pin)
+        menu.addAction("New note", self.m.new)
+        menu.addAction("Duplicate", lambda: self.m.new(copy.deepcopy(self.n)))
+        menu.addAction("Lock" if rw else "Unlock", self.lock)
+        pin = menu.addAction("Always on top", self.pin)
         pin.setCheckable(True)
         pin.setChecked(self.n.get("on_top", False))
-        menu.addAction("Testo più piccolo", lambda: self.scale(-1))
-        menu.addAction("Testo più grande", lambda: self.scale(1))
+        menu.addAction("Smaller text", lambda: self.scale(-1))
+        menu.addAction("Larger text", lambda: self.scale(1))
         if self.n.get("manual_height"):
-            menu.addAction("Ripristina altezza automatica", self.auto_height)
-        menu.addAction("Elimina…", lambda: self.m.remove(self))
+            menu.addAction("Restore automatic height", self.auto_height)
+        menu.addAction("Delete note…", lambda: self.m.remove(self))
         menu.addSeparator()
         self.m.add_actions(menu)
         return menu

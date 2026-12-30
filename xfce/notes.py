@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 from drag import Drags
 from sheet import COLORS, Note
 from trash import LIMIT, TrashWindow
+from updates_ui import Updates
 
 START = Path.home() / ".config/autostart/it.stickynotes.Keep.desktop"
 
@@ -43,15 +44,15 @@ def timer(ms, fn, single=False):
 def load_store():
     if not STORE.exists():
         if (KEEP / "state.json").is_file():
-            raise ValueError("Ripristina notes.json dal backup prima di riattivare Keep.")
+            raise ValueError("Restore notes.json from a backup before reconnecting Keep.")
         return dict(version=1, hidden=False, next_id=1, notes=[], trash=[])
     d = json.loads(STORE.read_text())
     if not isinstance(d.get("notes"), list) or not isinstance(d.get("trash", []), list):
-        raise ValueError("archivio non valido")
+        raise ValueError("Invalid note storage format.")
     d.setdefault("trash", [])
     ids = [n["id"] for n in d["notes"] + d["trash"]]
     if len(set(ids)) != len(ids) or not all(isinstance(i, int) and i > 0 for i in ids):
-        raise ValueError("identificatori delle note non validi")
+        raise ValueError("Invalid note IDs.")
     d["next_id"] = max(d.get("next_id", 1), max(ids, default=0) + 1)
     return d
 
@@ -77,9 +78,9 @@ class Manager:
         self.in_error = False
         self.data = load_store()
         self.state = (
-            "Rinnova accesso"
+            "Sign in again"
             if (KEEP / "auth-expired.txt").is_file()
-            else ("Sincronizza" if CRED.is_file() else "Collega Keep")
+            else ("Sync now" if CRED.is_file() else "Connect Keep")
         )
         self.saver = timer(300, self.flush, True)
         self.push = timer(2100, self.sync, True)
@@ -90,6 +91,7 @@ class Manager:
         self.backup_proc = None
         self.trash_window = None
         self.tray_bin = None
+        self.updates = Updates(self)
         self.tray = None
         if W.QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = W.QSystemTrayIcon(G.QIcon(str(ICON)), app)
@@ -127,22 +129,23 @@ class Manager:
 
     def build_tray(self):
         self.tray_menu.clear()
-        self.tray_menu.addAction("Nuova nota", self.new)
+        self.tray_menu.addAction("New note", self.new)
         self.tray_bin = self.tray_menu.addAction(self.trash_text(), self.show_trash)
-        self.tray_menu.addAction("Mostra o nascondi note", self.toggle_visible)
+        self.tray_menu.addAction("Show or hide notes", self.toggle_visible)
         self.add_actions(self.tray_menu, tray=True)
 
     def add_actions(self, menu, tray=False):
         if not tray:
             menu.addAction(self.trash_text(), self.show_trash)
-        menu.addAction("Mostra tutte", self.reveal)
+        menu.addAction("Show all notes", self.reveal)
         if not self.local_only:
             menu.addAction("Google Keep · " + self.state, self.action)
             if CRED.is_file():
-                menu.addAction("Rinnova accesso…", self.connect_keep)
-        menu.addAction("Backup adesso", self.backup)
-        menu.addAction("Guida e avvio automatico", self.help)
-        menu.addAction("Esci e salva", W.QApplication.quit)
+                menu.addAction("Sign in again…", self.connect_keep)
+        menu.addAction("Back up now", self.backup)
+        menu.addAction("Check for updates…", self.updates.check)
+        menu.addAction("Help and startup", self.help)
+        menu.addAction("Save and quit", W.QApplication.quit)
 
     def parent(self):
         return next(
@@ -156,11 +159,12 @@ class Manager:
     def help(self):
         active = START.is_file() and "Hidden=true" not in START.read_text()
         self.info(
-            ("Avvio automatico attivo." if active else "Avvio automatico disattivato.")
-            + "\n\nIn XFCE puoi gestirlo in Sessione e avvio → Avvio automatico.\n\n"
-            "Le note sono salvate sul computer. Il backup viene eseguito ogni 15 minuti.\n"
-            "Ctrl+N crea una nota. Ctrl+Maiusc+T apre il cestino. Il tasto destro apre colori, comandi e Google Keep.\n\n"
-            "Keep sincronizza solo le note nate qui. Le cancellazioni si propagano in entrambe le direzioni."
+            f"Note Keep {self.app.applicationVersion()} · XFCE\n\n"
+            + ("Launch at login is enabled." if active else "Launch at login is disabled.")
+            + "\n\nIn XFCE, open Session and Startup → Application Autostart to change this.\n\n"
+            "Notes are saved on this computer and backed up every 15 minutes.\n"
+            "Ctrl+N creates a note. Ctrl+Shift+T opens Trash. Right-click a note for colors, updates and Google Keep.\n\n"
+            "Keep syncs only notes created here. Deleting a linked note moves it to Trash in both apps."
         )
 
     def check_raise(self):
@@ -239,10 +243,10 @@ class Manager:
         self.refresh_trash()
 
     def remove(self, w):
-        msg = "Spostare la nota nel cestino? Se collegata, sarà cestinata anche in Keep."
+        msg = "Move this note to Trash? If linked, it will also move to Trash in Google Keep."
         if (
             W.QMessageBox.question(
-                w, "Elimina nota", msg, W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No
+                w, "Delete note", msg, W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No
             )
             != W.QMessageBox.Yes
         ):
@@ -256,7 +260,7 @@ class Manager:
         self.flush()
 
     def trash_text(self):
-        return f"Cestino ({len(self.data['trash'])})"
+        return f"Trash ({len(self.data['trash'])})"
 
     def refresh_trash(self):
         if self.tray_bin is not None:
@@ -319,7 +323,7 @@ class Manager:
                 W.QMessageBox.critical(
                     self.parent(),
                     "Note Keep",
-                    "Impossibile salvare. Verifica spazio e permessi prima di uscire.",
+                    "Could not save your notes. Check disk space and file permissions before quitting.",
                 )
             return False
         self.in_error = False
@@ -331,7 +335,7 @@ class Manager:
         if self.saver.isActive() and not self.flush():
             return
         p = self.backup_proc = C.QProcess()
-        p.finished.connect(lambda code, status: self.set_status("Errore backup") if code else None)
+        p.finished.connect(lambda code, status: self.set_status("Backup failed") if code else None)
         p.start(str(ROOT / "kit/bin/sticky-notes-backup"), [])
 
     def quit(self):
@@ -356,12 +360,12 @@ class Manager:
     def connect_keep(self):
         if self.busy:
             return
-        self.set_status("Preparazione…")
+        self.set_status("Setting up Keep…")
         self.worker("prepare")
 
     def login(self):
         d = W.QDialog(self.parent())
-        d.setWindowTitle("Note Keep  ·  Collega Google Keep")
+        d.setWindowTitle("Note Keep  ·  Connect Google Keep")
         d.setMinimumWidth(465)
         d.setStyleSheet(
             'QDialog {background:#f8f8fb;} QLabel {color:#282939;font:14px "DejaVu Sans";letter-spacing:0;} QLineEdit {color:#252936;background:white;border:1px solid #c5c6d5;border-radius:5px;padding:8px;font-size:14px;} QLineEdit:focus {border:1px solid #2763be;} QPushButton {padding:7px 12px;}'
@@ -370,28 +374,28 @@ class Manager:
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(12)
         helptext = W.QLabel(
-            "<b>Accesso tramite gkeepapi</b><br><br>"
-            'Apri in una finestra privata <a href="https://accounts.google.com/EmbeddedSetup">Google EmbeddedSetup</a>. '
-            "Accedi e accetta. Con Ctrl+Maiusc+I cerca il cookie <b>oauth_token</b> di accounts.google.com in Applicazione o Archiviazione. "
-            "Incollalo qui subito. Non inserire la password.<br><br>"
-            "Il programma usa un servizio non ufficiale. Il token permanente dà ampio accesso al tuo account Google. "
-            "Il token e la cache delle note vengono salvati in locale, con accesso riservato al tuo utente.<br><br>"
-            "Verranno sincronizzate le note create sul desktop, incluse le cancellazioni."
+            "<b>Sign in with gkeepapi</b><br><br>"
+            'In a private browser window, open <a href="https://accounts.google.com/EmbeddedSetup">Google EmbeddedSetup</a>. '
+            "Sign in and accept. Press Ctrl+Shift+I. Under Application or Storage, find the <b>oauth_token</b> cookie for accounts.google.com. "
+            "Paste its value here right away. Do not enter your password.<br><br>"
+            "This app uses an unofficial service. The long-lived token grants broad access to your Google account. "
+            "The token and note cache are stored locally in files private to your user account.<br><br>"
+            "Notes created on this desktop will sync with Keep, including deletions."
         )
         helptext.setOpenExternalLinks(True)
         helptext.setWordWrap(True)
         helptext.setMaximumWidth(435)
         layout.addWidget(helptext)
         email = W.QLineEdit()
-        email.setPlaceholderText("Indirizzo email Google")
+        email.setPlaceholderText("Google email address")
         token = W.QLineEdit()
         token.setEchoMode(W.QLineEdit.Password)
-        token.setPlaceholderText("Valore temporaneo di oauth_token")
+        token.setPlaceholderText("Temporary oauth_token value")
         layout.addWidget(email)
         layout.addWidget(token)
         buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel | W.QDialogButtonBox.Ok)
-        buttons.button(W.QDialogButtonBox.Ok).setText("Collega e sincronizza")
-        buttons.button(W.QDialogButtonBox.Cancel).setText("Annulla")
+        buttons.button(W.QDialogButtonBox.Ok).setText("Connect and sync")
+        buttons.button(W.QDialogButtonBox.Cancel).setText("Cancel")
         buttons.accepted.connect(d.accept)
         buttons.rejected.connect(d.reject)
         buttons.button(W.QDialogButtonBox.Ok).setStyleSheet(
@@ -403,12 +407,12 @@ class Manager:
             and "@" in email.text()
             and token.text().strip().startswith("oauth2_")
         ):
-            self.set_status("Accesso…")
+            self.set_status("Signing in…")
             self.worker("login", dict(email=email.text().strip(), oauth_token=token.text().strip()))
         else:
             if d.result() == W.QDialog.Accepted:
-                self.info("Controlla indirizzo email e cookie oauth_token.")
-            self.set_status("Sincronizza" if CRED.is_file() else "Collega Keep")
+                self.info("Check your email address and the oauth_token cookie.")
+            self.set_status("Sync now" if CRED.is_file() else "Connect Keep")
         token.clear()
         d.deleteLater()
 
@@ -424,12 +428,12 @@ class Manager:
             self.pending = True
             return
         if not ENV.exists():
-            self.set_status("Configura Keep")
+            self.set_status("Set up Keep")
             return
         if (self.saver.isActive() and not self.flush()) or self.in_error:
             return
         self.before = {str(n["id"]): n["text"] for n in self.data["notes"]}
-        self.set_status("Sincronizzo…")
+        self.set_status("Syncing…")
         self.worker("sync")
 
     def stop_worker(self):
@@ -468,25 +472,23 @@ class Manager:
             if out.get("ready"):
                 self.login()
             else:
-                self.set_status("Riprova Keep")
+                self.set_status("Retry Keep")
                 self.info(
-                    "Non ho potuto installare le librerie di Keep. Controlla la rete e riprova. Le note locali restano disponibili."
+                    "Could not install the Keep libraries. Check your connection and try again. Your local notes are still available."
                 )
         elif mode == "login":
             if out.get("ok"):
                 self.sync()
             else:
-                self.set_status("Riprova Keep")
+                self.set_status("Retry Keep")
                 self.info(
-                    "È già collegato un altro account."
+                    "A different account is already connected."
                     if out.get("error") == "account"
-                    else "Accesso non riuscito. Verifica la rete e riprova con un nuovo oauth_token."
+                    else "Sign-in failed. Check your connection and try again with a new oauth_token."
                 )
         elif "error" in out:
             self.set_status(
-                {"auth": "Rinnova accesso", "network": "Senza rete"}.get(
-                    out["error"], "Riprova Keep"
-                )
+                {"auth": "Sign in again", "network": "Offline"}.get(out["error"], "Retry Keep")
             )
         else:
             self.merge(out)
@@ -518,6 +520,7 @@ class Manager:
 def main():
     app = W.QApplication(sys.argv)
     app.setApplicationName("Note Keep")
+    app.setApplicationVersion((ROOT / "revision").read_text().split()[-1])
     app.setDesktopFileName("it.stickynotes.Keep")
     app.setWindowIcon(G.QIcon(str(ICON)))
     app.setQuitOnLastWindowClosed(False)
@@ -538,7 +541,9 @@ def main():
             app.manager.show_trash()
     except Exception as exc:
         W.QMessageBox.critical(
-            None, "Note Keep", "Impossibile aprire le note. Archivio conservato.\n" + str(exc)
+            None,
+            "Note Keep",
+            "Could not open your notes. Your data file is unchanged.\n" + str(exc),
         )
         return 1
     return app.exec_()

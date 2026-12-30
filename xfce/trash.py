@@ -12,9 +12,9 @@ LIMIT = 50
 
 def timestamp(note):
     try:
-        return datetime.fromtimestamp(note["deleted_at"]).strftime("%d/%m/%Y   %H:%M")
+        return datetime.fromtimestamp(note["deleted_at"]).strftime("%Y-%m-%d   %H:%M")
     except (KeyError, OSError, TypeError, ValueError, OverflowError):
-        return "Data non disponibile"
+        return "Date unavailable"
 
 
 def note_icon(color):
@@ -36,7 +36,7 @@ class TrashWindow(W.QDialog):
     def __init__(self, manager):
         super().__init__()
         self.manager = manager
-        self.setWindowTitle("Cestino di Note Keep")
+        self.setWindowTitle("Note Keep · Trash")
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         self.resize(780, 462)
         self.setStyleSheet(
@@ -59,8 +59,8 @@ class TrashWindow(W.QDialog):
         top.addStretch()
         self.search = W.QLineEdit()
         self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText("Cerca nel cestino")
-        self.search.setAccessibleName("Cerca nel cestino")
+        self.search.setPlaceholderText("Search Trash")
+        self.search.setAccessibleName("Search Trash")
         self.search.setMinimumWidth(210)
         self.search.setMinimumHeight(32)
         top.addWidget(self.search)
@@ -68,7 +68,7 @@ class TrashWindow(W.QDialog):
         content = W.QHBoxLayout()
         content.setSpacing(14)
         self.rows = W.QListWidget()
-        self.rows.setAccessibleName("Note eliminate, dalla più recente")
+        self.rows.setAccessibleName("Deleted notes, newest first")
         self.rows.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.rows.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
         self.rows.setTextElideMode(Qt.ElideRight)
@@ -81,14 +81,14 @@ class TrashWindow(W.QDialog):
         self.date = W.QLabel()
         right.addWidget(self.date)
         self.preview = W.QPlainTextEdit()
-        self.preview.setAccessibleName("Anteprima della nota eliminata")
+        self.preview.setAccessibleName("Deleted note preview")
         self.preview.setReadOnly(True)
         self.preview.setFrameShape(W.QFrame.NoFrame)
         right.addWidget(self.preview, 1)
         content.addLayout(right, 5)
         layout.addLayout(content, 1)
         self.hint = W.QLabel(
-            f"Sono conservate le ultime {LIMIT} note eliminate. Fai doppio clic su una nota per ripristinarla."
+            f"Trash keeps the last {LIMIT} deleted notes. Double-click a note to restore it."
         )
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("font-size:13px;")
@@ -103,11 +103,11 @@ class TrashWindow(W.QDialog):
             actions.addWidget(b)
             return b
 
-        self.empty = add("Svuota cestino…", lambda: self.delete(True))
-        self.delete_one = add("Elimina…", lambda: self.delete(False))
+        self.empty = add("Empty Trash…", lambda: self.delete(True))
+        self.delete_one = add("Delete…", lambda: self.delete(False))
         actions.addStretch()
-        self.all = add("Ripristina tutte", lambda: self.manager.restore_many(self.ids()))
-        self.restore = add("Ripristina", self.restore_one)
+        self.all = add("Restore all", lambda: self.manager.restore_many(self.ids()))
+        self.restore = add("Restore", self.restore_one)
         self.restore.setStyleSheet(
             "QPushButton{background:#2469bd;color:white;font-weight:bold;border:0;border-radius:6px;padding:0 15px;} QPushButton:hover{background:#1e579e;} QPushButton:disabled{background:palette(mid);color:palette(window-text);}"
         )
@@ -135,7 +135,7 @@ class TrashWindow(W.QDialog):
         old_row = max(self.rows.currentRow(), 0)
         query = self.search.text().strip().casefold()
         notes = self.manager.data["trash"]
-        self.title.setText(f"Cestino ({len(notes)})")
+        self.title.setText(f"Trash ({len(notes)})")
         with C.QSignalBlocker(self.rows):
             self.rows.clear()
             for n in reversed(notes):
@@ -143,7 +143,7 @@ class TrashWindow(W.QDialog):
                 if query and query not in text.casefold():
                     continue
                 title = next(
-                    (line.strip() for line in text.splitlines() if line.strip()), "Nota vuota"
+                    (line.strip() for line in text.splitlines() if line.strip()), "Empty note"
                 )
                 item = W.QListWidgetItem(
                     note_icon(COLORS[n.get("color", 0) % len(COLORS)]),
@@ -164,12 +164,12 @@ class TrashWindow(W.QDialog):
         self.restore.setEnabled(note is not None)
         self.delete_one.setEnabled(note is not None)
         if note is None:
-            self.date.setText("Anteprima")
-            text = "Nessun risultato" if self.manager.data["trash"] else "Il cestino è vuoto"
+            self.date.setText("Preview")
+            text = "No results" if self.manager.data["trash"] else "Trash is empty"
             bg, fg = "palette(alternate-base)", "palette(text)"
         else:
-            self.date.setText("Eliminata · " + timestamp(note))
-            text = note.get("text", "") or "Nota vuota"
+            self.date.setText("Deleted · " + timestamp(note))
+            text = note.get("text", "") or "Empty note"
             bg, fg = COLORS[note.get("color", 0) % len(COLORS)], "#322f38"
         self.preview.setStyleSheet(
             f"QPlainTextEdit{{background:{bg};color:{fg};font:13pt Sans;border-radius:10px;padding:12px;}}"
@@ -189,18 +189,18 @@ class TrashWindow(W.QDialog):
         ids = self.ids() if all_notes else self.ids() & {self.current_id()}
         if not ids:
             return
-        title = "Svuota il cestino locale" if all_notes else "Elimina dal cestino locale"
-        what = (
-            f"Rimuovere tutte le {len(ids)} note" if all_notes else "Rimuovere la nota selezionata"
-        )
+        title = "Empty local Trash" if all_notes else "Delete from local Trash"
+        what = f"Delete all {len(ids)} notes" if all_notes else "Delete the selected note"
         box = W.QMessageBox(
-            W.QMessageBox.Warning, title, what + " dal cestino di Note Keep?", parent=self
+            W.QMessageBox.Warning, title, what + " from Note Keep Trash?", parent=self
         )
         box.setInformativeText(
-            "L’operazione è definitiva. Il cestino di Google Keep e i backup non verranno svuotati."
+            "This cannot be undone. Google Keep Trash and your backups will stay intact."
         )
-        confirm = box.addButton("Svuota" if all_notes else "Elimina", W.QMessageBox.DestructiveRole)
-        cancel = box.addButton("Annulla", W.QMessageBox.RejectRole)
+        confirm = box.addButton(
+            "Empty Trash" if all_notes else "Delete", W.QMessageBox.DestructiveRole
+        )
+        cancel = box.addButton("Cancel", W.QMessageBox.RejectRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
         box.exec_()

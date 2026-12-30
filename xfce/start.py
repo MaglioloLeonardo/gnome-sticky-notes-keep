@@ -10,11 +10,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 HERE = Path(__file__).resolve().parent
-# Local launchers carry the kit alongside the entry point. In a checkout
-# the unmodified GNOME kit lives one level above xfce/.
-KIT = HERE / "kit" if (HERE / "kit").is_dir() else HERE.parent
+sys.path.insert(0, str(HERE))
+import updater
+from updater import APP
+
 HOME = Path.home()
-APP = HOME / ".local/share/sticky-notes-xfce"
+ENGLISH = dict(os.environ, LANGUAGE="en", LC_ALL="C.UTF-8")
+COMMENT = "Desktop sticky notes with local backups and optional Google Keep sync"
 DESKTOP = "it.stickynotes.Keep.desktop"
 START = HOME / ".config/autostart" / DESKTOP
 MENU = HOME / ".local/share/applications" / DESKTOP
@@ -27,7 +29,7 @@ def write_entry(path, auto):
     data = f"""[Desktop Entry]
 Type=Application
 Name=Note Keep
-Comment=Note adesive con salvataggio locale e sincronizzazione Google Keep facoltativa
+Comment={COMMENT}
 Exec=/usr/bin/python3 -I "{APP}/notes.py"{arg}
 Icon={APP}/note.svg
 Terminal=false
@@ -38,10 +40,21 @@ Categories=Office;
         data += f"""Actions=Trash;
 
 [Desktop Action Trash]
-Name=Cestino delle note
+Name=Deleted notes
 Icon=user-trash
 Exec=/usr/bin/python3 -I "{APP}/notes.py" --trash
 """
+    elif path.exists():
+        # Keep user startup preferences, including a disabled entry.
+        current = path.read_text()
+        if f'Exec=/usr/bin/python3 -I "{APP}/notes.py" --autostart' not in current:
+            return
+        data = "".join(
+            f"Comment={COMMENT}\n" if line.startswith("Comment=") else line
+            for line in current.splitlines(keepends=True)
+        )
+        if data == current:
+            return
     with NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
         f.write(data)
     os.replace(f.name, path)
@@ -59,64 +72,38 @@ def running():
             return True
 
 
+def register():
+    write_entry(MENU, False)
+    write_entry(START, True)
+
+
 def install():
     marker = APP / "installed"
-    revision = (HERE / "revision").read_text()
-    if (
-        marker.is_file()
-        and marker.read_text() == revision
-        and (APP / "notes.py").is_file()
-        and (APP / "sheet.py").is_file()
-        and (APP / "drag.py").is_file()
-        and (APP / "trash.py").is_file()
-    ):
-        return
-    if APP.is_symlink() or APP.exists() and not (APP / "revision").exists() and list(APP.iterdir()):
-        raise RuntimeError(f"La cartella {APP} è già in uso.")
+    if marker.is_file():
+        try:
+            current = updater.version(marker.read_text())
+        except ValueError:
+            current = ()
+        bundled = updater.version((HERE / "revision").read_text())
+        # A desktop shortcut can carry a much older installer than the live app.
+        # In particular, never undo a GitHub fix with the same version number.
+        if current > bundled or (
+            current == bundled
+            and all((APP / name).is_file() for name in updater.FILES)
+            and ((HERE / "kit").is_dir() or updater.matches(updater.local_files(HERE)))
+        ):
+            return
     while running():
-        message = "Fai clic destro su una nota e scegli «Esci e salva». Se hai il menu •••, usa quello. Poi premi OK per aggiornare."
+        message = "Right-click a note and choose the last menu item to save and quit. Then click OK to update Note Keep."
         if (
             not shutil.which("zenity")
             or subprocess.run(
-                ["zenity", "--question", "--title=Aggiorna Note Keep", "--text=" + message]
+                ["zenity", "--question", "--title=Update Note Keep", "--text=" + message],
+                env=ENGLISH,
             ).returncode
         ):
             raise SystemExit(message)
-    APP.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Copy only the files needed at run time, never an entire user checkout.
-    files = {
-        f: HERE / f
-        for f in (
-            "revision",
-            "notes.py",
-            "sheet.py",
-            "drag.py",
-            "trash.py",
-            "bridge.py",
-            "note.svg",
-            "LEGGIMI.md",
-        )
-    }
-    for name in (
-        "bin/sticky-notes-backup",
-        "bin/sticky-notes-configure",
-        "keep/sync.py",
-        "keep/requirements.txt",
-        "LICENSE",
-    ):
-        files["kit/" + name] = KIT / name
-    for name, src in files.items():
-        dest = APP / name
-        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=dest.parent, delete=False) as out:
-            out.write(src.read_bytes())
-            if name.startswith("kit/bin/"):
-                os.fchmod(out.fileno(), 0o700)
-        os.replace(out.name, dest)
-    write_entry(MENU, False)
-    if not START.exists():
-        write_entry(START, True)
-    marker.write_text(revision)
+    updater.install(updater.local_files(HERE), finish=register)
 
 
 def main():
@@ -149,10 +136,11 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        msg = "Installazione incompleta. " + str(exc)
+        msg = "Installation failed. " + str(exc)
         print(msg, file=sys.stderr)
         if shutil.which("zenity") and os.environ.get("DISPLAY"):
             subprocess.run(
-                ["zenity", "--error", "--title=Note Keep", "--no-markup", "--text=" + msg]
+                ["zenity", "--error", "--title=Note Keep", "--no-markup", "--text=" + msg],
+                env=ENGLISH,
             )
         sys.exit(1)

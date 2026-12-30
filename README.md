@@ -35,7 +35,10 @@ bash install.sh --xfce
 ```
 
 The installer adds **Note Keep** to your application menu and XFCE autostart.
-It uses your normal user account. Run the same command after pulling an update.
+It uses your normal user account. Right-click the panel icon or any note and
+choose **Check for updates…** to check the latest XFCE files on GitHub's
+`main` branch. Choose **Update and restart** to install the displayed commit.
+No GitHub token is required. Notes, Trash and settings stay in place.
 Use `bash install.sh --xfce --install-only` to install without opening windows.
 Use `bash install.sh --xfce --without-keep` to launch a local-only session.
 On the first normal launch, Keep setup is optional. Right-click a note to
@@ -50,7 +53,7 @@ only while the application is open. Backups run on launch and every 15 minutes.
 - Right-click for all 16 colors, new notes, duplication, locking, pinning,
   deletion, restore, Keep and backups. Ctrl+N creates a note while focused.
 - Click the panel icon to show or hide notes. Right-click it and select
-  **Cestino** to browse the 50 most recently deleted notes, search inside
+  **Trash** to browse the 50 most recently deleted notes, search inside
   them, preview, restore or empty the local bin. Right-clicking a note or
   pressing **Ctrl+Shift+T** while editing opens the same window. Removing
   items from this bin leaves the Google Keep trash and backups alone.
@@ -59,10 +62,10 @@ only while the application is open. Backups run on launch and every 15 minutes.
 XFCE uses desktop windows. Window stacking, workspaces, text rendering and
 the system tray depend on your window manager. GNOME Shell preferences,
 global shortcuts and monitor profiles are specific to the GNOME edition.
-The [Italian XFCE guide](xfce/LEGGIMI.md) includes file locations and login help.
+The [XFCE guide](xfce/README.md) includes file locations and login help.
 
 For an offline check in an isolated profile, run
-`/usr/bin/python3 -I xfce/test_xfce.py`.
+`/usr/bin/python3 -I xfce/test_xfce.py` and `/usr/bin/python3 -I xfce/test_update.py`.
 
 ## GNOME installation
 

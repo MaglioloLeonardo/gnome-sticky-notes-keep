@@ -138,7 +138,7 @@ def check_trash(manager):
 
     manager.tray_menu = W.QMenu()
     manager.build_tray()
-    assert manager.tray_bin.text() == "Cestino (0)"
+    assert manager.tray_bin.text() == "Trash (0)"
     manager.tray_bin.trigger()
     box = manager.trash_window
     assert box.isVisible() and box.rows.count() == 0
@@ -148,7 +148,7 @@ def check_trash(manager):
     manager.data["trash"].append(
         dict(
             id=3,
-            text="Prima\nSpesa",
+            text="First\nGroceries",
             color=2,
             x=22,
             y=34,
@@ -159,19 +159,19 @@ def check_trash(manager):
     )
     manager.new()
     w = manager.windows[max(manager.windows)]
-    w.editor.setPlainText("Prima\nAltra nota")
+    w.editor.setPlainText("First\nAnother note")
     key = w.n["id"]
     manager.discard(w)
-    assert manager.tray_bin.text() == "Cestino (2)"
+    assert manager.tray_bin.text() == "Trash (2)"
     (DATA / "show-trash").touch()
     manager.check_raise()
     QTest.qWait(20)
     assert box.current_id() == key and box.rows.count() == 2
-    assert "Altra nota" in box.preview.toPlainText()
-    assert "disponibile" not in box.date.text()
-    box.search.setText("sPesa")
+    assert "Another note" in box.preview.toPlainText()
+    assert "unavailable" not in box.date.text()
+    box.search.setText("gRoceries")
     assert box.current_id() == 3 and box.rows.count() == 1
-    assert "disponibile" in box.date.text()
+    assert "unavailable" in box.date.text()
     assert not box.empty.isEnabled() and not box.all.isEnabled()
     box.restore.click()
     assert manager.windows[3].n["spans"][0]["style"] == 1
@@ -218,7 +218,7 @@ def check_trash(manager):
     choose(True, True)
     box.empty.click()
     assert [n["id"] for n in load_store()["trash"]] == [4]
-    assert box.current_id() == 4 and manager.tray_bin.text() == "Cestino (1)"
+    assert box.current_id() == 4 and manager.tray_bin.text() == "Trash (1)"
     choose(True)
     box.empty.click()
     assert not load_store()["trash"] and box.rows.count() == 0
