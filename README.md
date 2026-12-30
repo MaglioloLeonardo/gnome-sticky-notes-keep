@@ -43,6 +43,9 @@ connect later. Keep sync checks every 30 seconds, pushes after edits and runs
 only while the application is open. Backups run on launch and every 15 minutes.
 
 - Drag the top strip to move a note. Drag the lower-right corner to resize it.
+  On X11, independent XInput2 pointers can move or resize different notes
+  concurrently. The first pointer to grab a note keeps it until release.
+  Resizing manually fixes its height. Right-click to restore automatic height.
 - Click the text to format it. Press Escape to hide the ribbon.
 - Right-click for all 16 colors, new notes, duplication, locking, pinning,
   deletion, restore, Keep and backups. Ctrl+N creates a note while focused.

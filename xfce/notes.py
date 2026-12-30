@@ -22,6 +22,7 @@ ENV = KEEP / "xfce-venv/bin/python"
 ICON = ROOT / "note.svg"
 # -I omits the script directory. Import only the installed sibling module.
 sys.path.insert(0, str(ROOT))
+from drag import Drags
 from sheet import COLORS, Note
 
 START = Path.home() / ".config/autostart/it.stickynotes.Keep.desktop"
@@ -65,6 +66,7 @@ def save_store(d):
 class Manager:
     def __init__(self, app):
         self.app = app
+        self.drags = Drags(app)
         self.local_only = "--without-keep" in sys.argv
         self.windows = {}
         self.closing = False

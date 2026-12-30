@@ -59,12 +59,13 @@ def install():
         and marker.read_text() == revision
         and (APP / "notes.py").is_file()
         and (APP / "sheet.py").is_file()
+        and (APP / "drag.py").is_file()
     ):
         return
     if APP.is_symlink() or APP.exists() and not (APP / "revision").exists() and list(APP.iterdir()):
         raise RuntimeError(f"La cartella {APP} è già in uso.")
     while running():
-        message = "Nelle vecchie note scegli il menu ••• → Esci e salva. Poi premi OK per aggiornare senza perdere le modifiche."
+        message = "Fai clic destro su una nota e scegli «Esci e salva». Se hai il menu •••, usa quello. Poi premi OK per aggiornare."
         if (
             not shutil.which("zenity")
             or subprocess.run(
@@ -76,7 +77,15 @@ def install():
     # Copy only the files needed at run time, never an entire user checkout.
     files = {
         f: HERE / f
-        for f in ("revision", "notes.py", "sheet.py", "bridge.py", "note.svg", "LEGGIMI.md")
+        for f in (
+            "revision",
+            "notes.py",
+            "sheet.py",
+            "drag.py",
+            "bridge.py",
+            "note.svg",
+            "LEGGIMI.md",
+        )
     }
     for name in (
         "bin/sticky-notes-backup",

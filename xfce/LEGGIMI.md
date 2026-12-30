@@ -9,6 +9,8 @@ Dal repository esegui `bash install.sh --xfce`. Se hai già l’avviatore **Note
 ## Comandi
 
 - Trascina la parte alta della nota per spostarla e l’angolo inferiore destro per ridimensionarla.
+  Con Independent pointers puoi spostare una nota mentre un altro utente ne ridimensiona un’altra. Se entrambi trascinate la stessa nota, il primo mantiene il controllo fino al rilascio.
+- Dopo il ridimensionamento manuale la nota conserva l’altezza scelta. Per ripristinare l’adattamento al contenuto scegli **Ripristina altezza automatica** con il tasto destro.
 - Fai clic nel testo per mostrare la barra di formattazione. Premi **Esc** per nasconderla. Le frecce fanno scorrere i pulsanti quando la nota è stretta.
 - Premi **Ctrl+N** per creare una nota. Usa **Tab** e **Maiusc+Tab** per il rientro degli elenchi.
 - Con il **tasto destro** scegli il colore, duplichi, blocchi o elimini una nota, gestisci Keep e recuperi l’ultima nota eliminata.

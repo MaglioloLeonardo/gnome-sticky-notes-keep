@@ -13,6 +13,122 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def check_drag(manager):
+    """Feed XCB packets to the native filter, including distinct XInput masters."""
+    import ctypes
+    import struct
+    from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W, sip
+    from PyQt5.QtCore import Qt, QPoint, QPointF
+    from PyQt5.QtTest import QTest
+    from drag import PRESS, MOTION, RELEASE, HIERARCHY
+
+    a, b = manager.windows[8], manager.windows[9]
+    screen = W.QApplication.primaryScreen().availableGeometry()
+    a.move(screen.topLeft() + QPoint(16, 20))
+    b.move(screen.topLeft() + QPoint(420, 20))
+    b.editor.setPlainText("Long text\n" * 18)
+    QTest.qWait(20)
+    assert b.height() > 180
+    drags = manager.drags
+    drags.opcode = 131
+
+    def dispatch(data):
+        ptr = sip.voidptr(ctypes.addressof(data))
+        return drags.nativeEventFilter(C.QByteArray(b"xcb_generic_event_t"), ptr)[0]
+
+    def packet(note, device, kind, root, local=(10, 8), held=True, button=1, opcode=131):
+        data = ctypes.create_string_buffer(88)
+        struct.pack_into("=BB2xIHH", data, 0, 35, opcode, 13, kind, device)
+        struct.pack_into("=I4xI", data, 16, button, int(note.winId()))
+        struct.pack_into("=iiiiH", data, 36, *[int(n * 65536) for n in (*root, *local)], 1)
+        struct.pack_into("=I", data, 84, 2 if held else 0)
+        return dispatch(data)
+
+    corner = (b.width() - 8, b.height() - 8)
+    start, size = a.pos(), b.size()
+    assert not packet(a, 7, PRESS, (100, 60), local=(80, 55))
+    assert not packet(a, 7, PRESS, (100, 60), button=3)
+    assert not packet(a, 7, PRESS, (100, 60), opcode=130)
+    assert packet(a, 7, PRESS, (100, 60))
+    assert packet(b, 11, PRESS, (630, 475), corner)
+    assert packet(a, 7, MOTION, (177, 101))
+    assert packet(b, 11, MOTION, (671, 250))
+    assert a.pos() == start + QPoint(77, 41)
+    assert b.size() == size + C.QSize(41, -225)
+    assert packet(a, 19, PRESS, (111, 70))  # another user cannot take over a drag
+    assert not packet(a, 19, MOTION, (20, 20))
+    assert a.pos() == start + QPoint(77, 41)
+    assert packet(a, 7, RELEASE, (180, 110))
+    assert packet(b, 11, RELEASE, (675, 235))
+    QTest.qWait(40)
+    assert a.pos() == start + QPoint(80, 50)
+    assert b.size() == size + C.QSize(45, -240)
+    assert not drags.active
+    assert not packet(a, 7, MOTION, (511, 79))
+    assert packet(a, 7, PRESS, (100, 60))
+    assert not packet(a, 7, MOTION, (202, 80), held=False)
+    assert not drags.active
+    assert packet(a, 7, PRESS, (100, 60))
+    assert packet(b, 11, PRESS, (456, 45))
+    change = ctypes.create_string_buffer(48)
+    struct.pack_into("=BB2xIHH", change, 0, 35, 131, 3, HIERARCHY, 0)
+    struct.pack_into("=H", change, 20, 1)
+    struct.pack_into("=H6xI", change, 36, 7, 2)
+    assert not dispatch(change)
+    assert set(drags.active) == {11}
+    b.hide()
+    assert not drags.active
+    b.show()
+    assert drags.start(12, a, QPoint(30, 8), QPoint(200, 100), 2)
+    assert drags.end(12, QPoint(240, 130))
+    assert a.pos() == start + QPoint(100, 65)
+
+    # Regular Qt fallback uses the event's position even when the OS cursor
+    # never moves. No native window-manager operation or display is required.
+    def mouse(pos, delta):
+        old = a.mapToGlobal(pos)
+        QTest.mousePress(a, Qt.LeftButton, pos=pos)
+        for etype, buttons in [
+            (C.QEvent.MouseMove, Qt.LeftButton),
+            (C.QEvent.MouseButtonRelease, Qt.NoButton),
+        ]:
+            move = etype == C.QEvent.MouseMove
+            e = G.QMouseEvent(
+                etype,
+                QPointF(pos + delta),
+                QPointF(old + delta),
+                Qt.NoButton if move else Qt.LeftButton,
+                buttons,
+                Qt.NoModifier,
+            )
+            W.QApplication.sendEvent(a, e)
+        QTest.qWait(30)
+        assert not drags.active
+
+    mouse(QPoint(32, 10), QPoint(16, 20))
+    assert a.pos() == start + QPoint(116, 85)
+    size = a.size()
+    mouse(QPoint(a.width() - 9, a.height() - 9), QPoint(35, 10))
+    assert a.size() == size + C.QSize(35, 10)
+    manager.flush()
+    saved = json.loads((Path.home() / ".local/share/sticky-notes/notes.json").read_text())["notes"]
+    assert (saved[0]["x"], saved[0]["y"]) == (a.x(), a.y())
+    assert (saved[1]["w"], saved[1]["h"]) == (b.width(), b.height())
+    assert saved[1]["manual_height"]
+    restored = type(b)(manager, saved[1])
+    restored.show()
+    QTest.qWait(40)
+    assert restored.size() == b.size()
+    restored.auto_height()
+    QTest.qWait(40)
+    assert restored.height() > b.height()
+    restored.hide()
+    restored.deleteLater()
+    print(
+        "Independent move, manual resize, two simultaneous masters, release, disconnect and Qt fallback passed."
+    )
+
+
 def main(home):
     os.environ.update(
         HOME=str(home),
@@ -141,6 +257,7 @@ def main(home):
     manager.flush()
     assert store.stat().st_mode & 0o777 == 0o600
     assert notes.load_store()["notes"][0]["spans"] == w.n["spans"]
+    check_drag(manager)
     manager.quit()
     assert list((share / "sticky-notes-backup").glob("notes-*.json"))
     print(

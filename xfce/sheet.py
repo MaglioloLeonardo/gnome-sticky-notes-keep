@@ -15,6 +15,8 @@ from PyQt5 import QtGui as G
 from PyQt5 import QtWidgets as W
 from PyQt5.QtCore import Qt
 
+from drag import MOUSE
+
 COLORS = (
     "#f0de96",
     "#f5b7c0",
@@ -231,6 +233,11 @@ class Editor(W.QTextEdit):
         self.sheet.ribbon.refresh()
 
     def mousePressEvent(self, e):
+        point = self.viewport().mapTo(self.sheet, e.pos())
+        if e.button() == Qt.LeftButton and self.sheet.grip(point):
+            self.sheet.drags.start(MOUSE, self.sheet, point, e.globalPos())
+            e.accept()
+            return
         if e.button() == Qt.RightButton:
             e.accept()
             return
@@ -250,6 +257,18 @@ class Editor(W.QTextEdit):
                     )
                     return
         super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.LeftButton and self.sheet.drags.update(MOUSE, e.globalPos()):
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.sheet.drags.end(MOUSE, e.globalPos()):
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
 
     def focusInEvent(self, e):
         super().focusInEvent(e)
@@ -385,11 +404,6 @@ class Ribbon(W.QWidget):
             b.setChecked(bool(on))
 
 
-class Handle(W.QSizeGrip):
-    def paintEvent(self, e):
-        pass  # the card paints the corner
-
-
 class Note(W.QWidget):
     def __init__(self, manager, n):
         flags = Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
@@ -398,6 +412,7 @@ class Note(W.QWidget):
             flags |= Qt.WindowStaysOnTopHint
         super().__init__(flags=flags)
         self.m, self.n = manager, n
+        self.drags = manager.drags
         self.autosizing = False
         self.first_resize = True
         n.setdefault("expanded_h", n.get("h", 180))
@@ -410,10 +425,6 @@ class Note(W.QWidget):
         self.setMouseTracking(True)
         self.editor = Editor(self)
         self.ribbon = Ribbon(self)
-        self.handle = Handle(self)
-        self.handle.setCursor(Qt.SizeFDiagCursor)
-        self.handle.setFixedSize(18, 18)
-        self.drag = None
         self.resize(n.get("w", 230), n.get("h", 180))
         self.move(n.get("x", 100), n.get("y", 100))
         self.clamp()
@@ -444,9 +455,12 @@ class Note(W.QWidget):
         p.drawPath(shape)
 
     def queue_fit(self):
-        self.fit_timer.start(0)
+        if not self.n.get("manual_height") and not self.drags.owns(self):
+            self.fit_timer.start(0)
 
     def fit(self):
+        if self.n.get("manual_height") or self.drags.owns(self):
+            return
         # Keep room for the ribbon even at rest, as in notes.js.
         text_height = self.editor.document().documentLayout().documentSize().height()
         screen = W.QApplication.screenAt(self.geometry().center()) or W.QApplication.primaryScreen()
@@ -462,7 +476,6 @@ class Note(W.QWidget):
         h = 0 if self.ribbon.isHidden() else 40
         self.editor.setGeometry(13, 23, self.width() - 28, self.height() - 32 - h)
         self.ribbon.arrange()
-        self.handle.move(self.width() - 18, self.height() - 18)
 
     def editing(self, on):
         on = on and not self.editor.isReadOnly()
@@ -474,14 +487,29 @@ class Note(W.QWidget):
         if on:
             C.QTimer.singleShot(0, self.editor.ensureCursorVisible)
 
+    def auto_height(self):
+        self.n.pop("manual_height", None)
+        self.n["expanded_h"] = min(self.height(), 180)
+        self.queue_fit()
+        self.m.changed()
+
+    def grip(self, pos):
+        # Hit-test the two painted regions. Both are part of the top-level
+        # widget so Qt has no native QSizeGrip or WM resize operation to start.
+        if not (0 <= pos.x() < self.width() and 0 <= pos.y() < self.height()):
+            return None
+        if pos.y() < 19:
+            return "move"
+        if pos.x() >= self.width() - 18 and pos.y() >= self.height() - 18:
+            return "resize"
+        return None
+
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            if e.y() < 19:
-                self.editor.clearFocus()
-                self.editing(False)
-                if not self.windowHandle().startSystemMove():
-                    self.drag = e.globalPos() - self.pos()
-            elif not self.editor.isReadOnly():
+            if self.drags.start(MOUSE, self, e.pos(), e.globalPos()):
+                e.accept()
+                return
+            if not self.editor.isReadOnly():
                 self.editor.setFocus()
                 self.editing(True)
                 self.editor.setTextCursor(
@@ -489,12 +517,26 @@ class Note(W.QWidget):
                 )
 
     def mouseMoveEvent(self, e):
-        if self.drag is not None and e.buttons() & Qt.LeftButton:
-            self.move(e.globalPos() - self.drag)
-        self.setCursor(Qt.OpenHandCursor if e.y() < 19 else Qt.IBeamCursor)
+        if e.buttons() & Qt.LeftButton:
+            if self.drags.update(MOUSE, e.globalPos()):
+                e.accept()
+                return
+        else:
+            self.drags.end(MOUSE)
+        if not self.drags.owns(self):
+            self.setCursor(
+                {"move": Qt.OpenHandCursor, "resize": Qt.SizeFDiagCursor}.get(
+                    self.grip(e.pos()), Qt.IBeamCursor
+                )
+            )
 
     def mouseReleaseEvent(self, e):
-        self.drag = None
+        if e.button() == Qt.LeftButton and self.drags.end(MOUSE, e.globalPos()):
+            e.accept()
+
+    def hideEvent(self, e):
+        self.drags.forget(self)
+        super().hideEvent(e)
 
     def clamp(self):
         r = self.geometry()
@@ -622,6 +664,8 @@ class Note(W.QWidget):
         pin.setChecked(self.n.get("on_top", False))
         menu.addAction("Testo più piccolo", lambda: self.scale(-1))
         menu.addAction("Testo più grande", lambda: self.scale(1))
+        if self.n.get("manual_height"):
+            menu.addAction("Ripristina altezza automatica", self.auto_height)
         menu.addAction("Elimina…", lambda: self.m.remove(self))
         menu.addSeparator()
         self.m.add_actions(menu)
